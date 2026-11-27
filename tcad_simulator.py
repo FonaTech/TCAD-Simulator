@@ -7471,6 +7471,10 @@ def _fast_gaussian_filter(
             return gaussian_blur_fft(work.astype(np.float64), sig[0]).astype(np.float32)
         return work.copy()
     nd_mode = mode if mode in {"nearest", "reflect", "mirror", "wrap", "constant"} else "nearest"
+    if arr.ndim == 2 and nd_mode == "nearest" and abs(sig[0] - sig[1]) < 1e-9:
+        plan = _ldk_gauss_plan(tuple(arr.shape), sig[0], exact_below=exact_below)
+        if plan is not None:
+            return _ldk_gauss_apply(plan, work)
     factors = [max(1, int(s // 2.0)) if s > exact_below else 1 for s in sig]
     factors = [min(f, max(1, n // 4)) for f, n in zip(factors, arr.shape)]
     if all(f == 1 for f in factors):
@@ -7537,15 +7541,29 @@ def _ldk_disc_max(h: np.ndarray, radius_px: float) -> np.ndarray:
         ir = int(math.floor(r))
         yy, xx = np.mgrid[-ir : ir + 1, -ir : ir + 1]
         fp = (xx * xx + yy * yy) <= r * r + 1e-6
-        return _scipy_ndimage.maximum_filter(h, footprint=fp, mode="nearest")
+        if h.ndim != 2 or h.size < 262144:
+            return _scipy_ndimage.maximum_filter(h, footprint=fp, mode="nearest")
+        src = np.ascontiguousarray(h)
+        res = np.empty_like(src)
+        n0 = src.shape[0]
+
+        def job(lo: int, hi: int) -> None:
+            plo, phi = max(0, lo - ir), min(n0, hi + ir)
+            res[lo:hi] = _scipy_ndimage.maximum_filter(src[plo:phi], footprint=fp, mode="nearest")[lo - plo : hi - plo]
+
+        _ldk_run(job, n0, min_rows=32)
+        return res
     out = None
     for deg in (8.0, 24.0, 38.0, 52.0, 66.0, 82.0):
         th = math.radians(deg)
         a = int(math.floor(r * math.cos(th)))
         b = int(math.floor(r * math.sin(th)))
-        t = _scipy_ndimage.maximum_filter1d(h, size=2 * a + 1, axis=0, mode="nearest")
-        t = _scipy_ndimage.maximum_filter1d(t, size=2 * b + 1, axis=1, mode="nearest")
-        out = t if out is None else np.maximum(out, t)
+        t = _ldk_maxfilter1d(h, 2 * a + 1, 0)
+        t = _ldk_maxfilter1d(t, 2 * b + 1, 1)
+        if out is None:
+            out = t
+        else:
+            np.maximum(out, t, out=out)
     return out
 
 
@@ -7571,14 +7589,20 @@ def _ldk_ball_dilate(h_nm: np.ndarray, radius_nm: float, dx_nm: float, levels: i
     return out
 
 
-def _ldk_edt(mask: np.ndarray, dx_nm: float) -> np.ndarray:
-    """Euclidean distance (nm) from each True pixel to the nearest False pixel (0 on False)."""
+def _ldk_edt(mask: np.ndarray, dx_nm: float, cap_nm: Optional[float] = None) -> np.ndarray:
+    """Euclidean distance (nm) from each True pixel to the nearest False pixel (0 on False).
+
+    With cap_nm, distances up to cap_nm are exact and larger ones only exceed cap_nm; the transform
+    then runs band-parallel.
+    """
     m = np.asarray(mask, dtype=bool)
     if not np.any(m):
         return np.zeros(m.shape, dtype=np.float32)
     if not np.any(~m):
         return np.full(m.shape, np.float32(1e9), dtype=np.float32)
     if _scipy_ndimage is not None:
+        if cap_nm is not None and math.isfinite(float(cap_nm)):
+            return _ldk_edt_capped(m, float(dx_nm), float(cap_nm))
         return (_scipy_ndimage.distance_transform_edt(m) * float(dx_nm)).astype(np.float32)
     # Fallback: city-block distance by repeated erosion (slow; only without SciPy).
     out = np.zeros(m.shape, dtype=np.float32)
@@ -7607,6 +7631,261 @@ def _ldk_resample_2d(arr: np.ndarray, shape: Tuple[int, int], order: int = 1) ->
     xi = np.clip((np.arange(shape[0]) + 0.5) * a.shape[0] / shape[0] - 0.5, 0, a.shape[0] - 1).round().astype(int)
     yi = np.clip((np.arange(shape[1]) + 0.5) * a.shape[1] / shape[1] - 0.5, 0, a.shape[1] - 1).round().astype(int)
     return a[np.ix_(xi, yi)]
+
+
+# -- multi-threaded 2D/3D primitives ------------------------------------------------------------
+# NumPy ufuncs and scipy.ndimage filters release the GIL on large arrays, so band-parallel work in a
+# thread pool scales with cores. Bands split an axis that the operation does not couple (or carry a
+# halo along it), so results are bit-identical to the single-threaded call.
+
+_LDK_POOL: Optional[Any] = None
+_LDK_POOL_LOCK = threading.Lock()
+
+
+def _ldk_threads() -> int:
+    try:
+        n = int(os.environ.get("TCAD_LDK_THREADS", "0") or 0)
+    except Exception:
+        n = 0
+    if n <= 0:
+        n = min(12, max(1, (os.cpu_count() or 2) - 1))
+    return int(max(1, n))
+
+
+def _ldk_pool() -> Any:
+    global _LDK_POOL
+    if _LDK_POOL is None:
+        with _LDK_POOL_LOCK:
+            if _LDK_POOL is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                _LDK_POOL = ThreadPoolExecutor(max_workers=_ldk_threads(), thread_name_prefix="tcad-ldk")
+    return _LDK_POOL
+
+
+def _ldk_bands(n: int, min_rows: int = 64, align: int = 1) -> List[Tuple[int, int]]:
+    """Split range(n) into contiguous bands for the pool (band edges are multiples of `align`)."""
+    nt = _ldk_threads()
+    nb = int(max(1, min(2 * nt, n // max(1, min_rows))))
+    if nb <= 1:
+        return [(0, n)]
+    edges = sorted({0, n} | {min(n, int(round(i * n / nb / align)) * align) for i in range(1, nb)})
+    return [(a, b) for a, b in zip(edges[:-1], edges[1:]) if b > a]
+
+
+def _ldk_run(fn: Callable[[int, int], Any], n: int, *, min_rows: int = 64, align: int = 1) -> List[Any]:
+    """Run fn(lo, hi) over bands of range(n); serial when the array is small or threads == 1."""
+    bands = _ldk_bands(n, min_rows=min_rows, align=align)
+    if len(bands) == 1 or _ldk_threads() <= 1:
+        return [fn(a, b) for a, b in bands]
+    futs = [_ldk_pool().submit(fn, a, b) for a, b in bands]
+    return [f.result() for f in futs]
+
+
+def _ldk_maxfilter1d(arr: np.ndarray, size: int, axis: int) -> np.ndarray:
+    """scipy maximum_filter1d (mode nearest) on a 2D array, band-parallel across the other axis."""
+    size = int(size)
+    if size <= 1:
+        return arr
+    a = np.ascontiguousarray(arr)
+    if a.ndim != 2 or a.size < 262144:
+        return _scipy_ndimage.maximum_filter1d(a, size=size, axis=axis, mode="nearest")
+    out = np.empty_like(a)
+    if axis == 0:
+        def job(lo: int, hi: int) -> None:
+            out[:, lo:hi] = _scipy_ndimage.maximum_filter1d(a[:, lo:hi], size=size, axis=0, mode="nearest")
+
+        _ldk_run(job, a.shape[1], min_rows=32)
+    else:
+        def job(lo: int, hi: int) -> None:
+            _scipy_ndimage.maximum_filter1d(a[lo:hi], size=size, axis=1, mode="nearest", output=out[lo:hi])
+
+        _ldk_run(job, a.shape[0], min_rows=32)
+    return out
+
+
+def _ldk_maxfilter2d(arr: np.ndarray, half_px: int) -> np.ndarray:
+    """Square max filter of half-width half_px (pixels), mode nearest."""
+    k = int(max(0, half_px))
+    if k <= 0:
+        return arr
+    return _ldk_maxfilter1d(_ldk_maxfilter1d(arr, 2 * k + 1, 0), 2 * k + 1, 1)
+
+
+def _ldk_edt_capped(mask: np.ndarray, sampling: float, cap: float) -> np.ndarray:
+    """Euclidean distance from True cells to the nearest False cell (float32, scaled by sampling).
+
+    Values up to `cap` (same units) are exact; larger values are only guaranteed to exceed cap.
+    Bands along axis 0 carry a halo of ceil(cap/sampling)+1 cells, so each band is independent.
+    Works for 2D and 3D masks.
+    """
+    m = np.asarray(mask, dtype=bool)
+    if m.size == 0 or not np.any(m):
+        return np.zeros(m.shape, dtype=np.float32)
+    if not np.any(~m):
+        return np.full(m.shape, np.float32(1e9), dtype=np.float32)
+    halo = int(math.ceil(float(cap) / max(float(sampling), 1e-12))) + 1
+    n0 = int(m.shape[0])
+    if halo * 4 >= n0 or m.size < 262144 or _ldk_threads() <= 1:
+        return (_scipy_ndimage.distance_transform_edt(m) * float(sampling)).astype(np.float32)
+    out = np.empty(m.shape, dtype=np.float32)
+
+    def job(lo: int, hi: int) -> None:
+        plo = max(0, lo - halo)
+        phi = min(n0, hi + halo)
+        sub = m[plo:phi]
+        if not np.any(~sub):
+            out[lo:hi] = np.float32(1e9)
+            return
+        d = _scipy_ndimage.distance_transform_edt(sub)
+        out[lo:hi] = (d[lo - plo : hi - plo] * float(sampling)).astype(np.float32)
+
+    _ldk_run(job, n0, min_rows=max(32, 2 * halo))
+    return out
+
+
+def _ldk_gauss_plan(shape: Tuple[int, int], sigma: float, exact_below: float = 3.0) -> Optional[Dict[str, Any]]:
+    """Coarse-grid plan for a wide 2D Gaussian (same factors and weights as _fast_gaussian_filter).
+
+    Returns None when the exact FIR path applies. The plan upsamples with two small dense
+    interpolation matrices (BLAS) instead of fancy indexing.
+    """
+    s = float(sigma)
+    if s <= exact_below or _scipy_ndimage is None:
+        return None
+    f = [min(max(1, int(s // 2.0)), max(1, int(n) // 4)) for n in shape]
+    if f[0] == 1 or f[1] == 1:
+        return None
+    nc = [int(math.ceil(int(n) / ff)) for n, ff in zip(shape, f)]
+    if nc[0] > 512 or nc[1] > 512:
+        return None
+    mats = []
+    for n, ff, c_n in zip(shape, f, nc):
+        c = (np.arange(n, dtype=np.float32) - np.float32((ff - 1) * 0.5)) / np.float32(ff)
+        i0 = np.floor(c).astype(np.int64)
+        w = (c - i0).astype(np.float32)
+        i1 = np.clip(i0 + 1, 0, c_n - 1)
+        i0 = np.clip(i0, 0, c_n - 1)
+        W = np.zeros((int(n), c_n), dtype=np.float32)
+        rows = np.arange(int(n))
+        np.add.at(W, (rows, i0), np.float32(1.0) - w)
+        np.add.at(W, (rows, i1), w)
+        mats.append(W)
+    sig_c = [math.sqrt(max(s * s - 0.25 * ff * ff, 0.25)) / ff for ff in f]
+    return {"f": f, "nc": nc, "sig_c": sig_c, "Wx": mats[0], "Wy": mats[1], "shape": tuple(int(v) for v in shape)}
+
+
+def _ldk_block_mean(arr: np.ndarray, f: Sequence[int]) -> np.ndarray:
+    """Block average by integer factors (edge padding to multiples), band-parallel over block rows."""
+    fx, fy = int(f[0]), int(f[1])
+    nx, ny = arr.shape
+    cx, cy = int(math.ceil(nx / fx)), int(math.ceil(ny / fy))
+    out = np.empty((cx, cy), dtype=np.float32)
+
+    def job(lo: int, hi: int) -> None:
+        x0, x1 = lo * fx, min(nx, hi * fx)
+        sub = np.asarray(arr[x0:x1], dtype=np.float32)
+        px = (hi - lo) * fx - sub.shape[0]
+        py = cy * fy - ny
+        if px or py:
+            sub = np.pad(sub, ((0, px), (0, py)), mode="edge")
+        out[lo:hi] = sub.reshape(hi - lo, fx, cy, fy).mean(axis=(1, 3), dtype=np.float32)
+
+    _ldk_run(job, cx, min_rows=2)
+    return out
+
+
+def _ldk_gauss_apply(plan: Dict[str, Any], arr: np.ndarray, *, coarse: Optional[np.ndarray] = None) -> np.ndarray:
+    """Apply a _ldk_gauss_plan to a 2D field (mode nearest)."""
+    c = _ldk_block_mean(arr, plan["f"]) if coarse is None else coarse
+    c = _scipy_ndimage.gaussian_filter(c, sigma=plan["sig_c"], mode="nearest").astype(np.float32, copy=False)
+    m = c @ plan["Wy"].T
+    return (plan["Wx"] @ m).astype(np.float32, copy=False)
+
+
+# -- deposition geometry shared by the dense and layered kernels ----------------------------------
+
+
+def _ldk_recess_geometry(h_nm: np.ndarray, dx_nm: float, window_px: float, cap_nm: float) -> Dict[str, np.ndarray]:
+    """Local recess geometry of a height map (all nm).
+
+    rim: highest surface within the window; depth: rim - h; recess: depth >= 2 voxels;
+    d: distance from a recess column to the nearest wall column; half: opening half-width
+    (largest d within the window, 1e9 outside recesses), so every column of a trench or hole sees
+    the full opening.
+    """
+    dx = float(dx_nm)
+    h = np.asarray(h_nm, dtype=np.float32)
+    rim = _ldk_disc_max(h, float(window_px))
+    depth = np.clip(rim - h, 0.0, None).astype(np.float32, copy=False)
+    recess = depth >= np.float32(2.0 * dx)
+    out: Dict[str, np.ndarray] = {"rim": rim, "depth": depth, "recess": recess}
+    if np.any(recess):
+        d = _ldk_edt(recess, dx, cap_nm=cap_nm)
+        half = _ldk_disc_max(d, float(window_px))
+        out["d"] = d
+        out["half"] = np.where(recess, half, np.float32(1e9)).astype(np.float32, copy=False)
+    return out
+
+
+def _ldk_los_fraction(depth: np.ndarray, width: np.ndarray, power: float) -> np.ndarray:
+    """Fraction of a cos^p line-of-sight flux that reaches the bottom of a slit of the given depth
+    and width (regularized incomplete beta of sin^2 of the opening half-angle)."""
+    th = np.arctan2(np.maximum(width, 1e-6) * 0.5, np.maximum(depth, 0.0))
+    s2 = np.sin(th) ** 2
+    try:
+        from scipy.special import betainc  # type: ignore
+
+        return betainc(0.5, 0.5 * (float(power) + 1.0), s2).astype(np.float32)
+    except Exception:
+        return np.sqrt(s2).astype(np.float32)
+
+
+_LDK_CONN6 = None
+
+
+def _ldk_reachable(allowed: np.ndarray, seed_top: np.ndarray) -> np.ndarray:
+    """Cells of `allowed` (3D) 6-connected to a seed cell in the top z-slice (seed_top: 2D bool)."""
+    global _LDK_CONN6
+    if _LDK_CONN6 is None:
+        _LDK_CONN6 = _scipy_ndimage.generate_binary_structure(3, 1)
+    lab, n = _scipy_ndimage.label(allowed, structure=_LDK_CONN6)
+    if n == 0:
+        return np.zeros(allowed.shape, dtype=bool)
+    top = lab[:, :, -1]
+    ids = np.unique(top[seed_top & (top > 0)])
+    lut = np.zeros(int(n) + 1, dtype=bool)
+    lut[ids] = True
+    return lut[lab]
+
+
+def _ldk_sealed_fill(void: np.ndarray, s: np.ndarray, seed_top: np.ndarray, levels: int) -> Tuple[np.ndarray, int]:
+    """Growth with pinch-off on a voxel slab.
+
+    s is the fill time of each void cell as a fraction of the step (<= 1 means the growth front
+    reaches it in an open geometry; inf: never). A cell is filled only if, at its fill time, it is
+    still connected to the gas above (top-slice seed cells) through cells that are still empty.
+    Time is quantized into `levels` bands; within band (s_k, s_k+1] connectivity is taken through
+    cells with s > s_k. Returns (fill mask, number of cells cut off by pinch-off).
+    """
+    cand = void & (s <= 1.0)
+    fill = np.zeros(void.shape, dtype=bool)
+    if not np.any(cand):
+        return fill, 0
+    k_n = int(max(1, levels))
+    edges = np.linspace(0.0, 1.0, k_n + 1, dtype=np.float32)
+    edges[0] = -np.inf
+    sealed = 0
+    for k in range(k_n):
+        lo, hi = edges[k], edges[k + 1]
+        band = cand & (s > lo) & (s <= hi)
+        if not np.any(band):
+            continue
+        reach = _ldk_reachable(void & (s > lo), seed_top)
+        got = band & reach
+        fill |= got
+        sealed += int(np.count_nonzero(band)) - int(np.count_nonzero(got))
+    return fill, sealed
 
 
 class _LdkLayer:
@@ -8188,8 +8467,10 @@ class LayeredDomainKernel:
 
     # -- deposition ---------------------------------------------------------------------------
     def _conformality(self, mat_id: int, method_key: str) -> float:
-        defaults = {"ald": 1.0, "cvd": 0.75, "pvd": 0.3, "electroplate": 0.5, "epitaxy": 0.0, "generic": 0.5}
+        defaults = {"ald": 1.0, "cvd": 0.75, "pvd": 0.3, "electroplate": 0.5, "epitaxy": 0.0, "generic": 0.0}
         c = defaults.get(method_key, 0.5)
+        if method_key == "generic":
+            return 0.0  # generic = columnar (vertical) growth, same as the dense kernel
         try:
             table = self.material_db.material(int(mat_id)).deposition_conformality or {}
             for k, v in table.items():
@@ -8199,6 +8480,15 @@ class LayeredDomainKernel:
         except Exception:
             pass
         return float(np.clip(c, 0.0, 1.0))
+
+    def _recess_maps(self, h: np.ndarray, window_px: float, cap_nm: float) -> Dict[str, np.ndarray]:
+        """Local recess geometry of a height map (see _ldk_recess_geometry)."""
+        return _ldk_recess_geometry(h, self.dx, window_px, cap_nm)
+
+    @staticmethod
+    def _los_fraction(depth: np.ndarray, width: np.ndarray, power: float) -> np.ndarray:
+        """Line-of-sight fraction at the bottom of a slit (see _ldk_los_fraction)."""
+        return _ldk_los_fraction(depth, width, power)
 
     def deposit(
         self,
@@ -8212,6 +8502,7 @@ class LayeredDomainKernel:
         sticking: float = 0.4,
         dopants: Optional[Dict[str, float]] = None,
         seed_mask: Optional[np.ndarray] = None,
+        temperature_c: float = 400.0,
     ) -> Dict[str, float]:
         t = float(max(thickness_nm, 0.0))
         if t <= 0.0:
@@ -8220,8 +8511,12 @@ class LayeredDomainKernel:
         h = self.surface()
         dx = self.dx
         c = self._conformality(mat_id, mk)
-        if mk in {"cvd", "pvd", "generic"}:
-            c *= float(1.0 - 0.6 * np.clip(directionality, 0.0, 1.0))
+        dirn = float(np.clip(directionality, 0.0, 1.0))
+        if mk in {"cvd", "pvd"}:
+            c *= float(1.0 - 0.6 * dirn)
+        bias = float(gap_fill_bias_nm)
+        void_lo = void_v = void_hi = None
+        n_void = 0
         if mk == "epitaxy":
             seeds = seed_mask if seed_mask is not None else np.ones((self.nx, self.ny), dtype=bool)
             if coverage_mask is not None:
@@ -8229,53 +8524,141 @@ class LayeredDomainKernel:
             if not np.any(seeds):
                 return {"added_nm_mean": 0.0}
             # (111) facets at 54.7 deg: thickness tapers to zero at the seed edge.
-            d_in = _ldk_edt(seeds, dx)
-            thk = np.minimum(np.float32(t), d_in * np.float32(math.tan(math.radians(54.7)))).astype(np.float32)
+            tan_f = math.tan(math.radians(54.7))
+            d_in = _ldk_edt(seeds, dx, cap_nm=t / tan_f + 2.0 * dx)
+            thk = np.minimum(np.float32(t), d_in * np.float32(tan_f)).astype(np.float32)
             thk[~seeds] = 0.0
         elif mk == "electroplate":
             # Bottom-up (superfill): recesses fill toward the local rim before the field grows.
             rim = _ldk_disc_max(h, float(np.clip(8.0 * t / dx, 1.0, 2048.0)))
-            boost = 3.0 + max(float(gap_fill_bias_nm), 0.0) / max(t, 1e-6)
+            boost = 3.0 + max(bias, 0.0) / max(t, 1e-6)
             h_new = np.maximum(h + np.float32(t), np.minimum(rim, h + np.float32(t * boost)))
             thk = (h_new - h).astype(np.float32)
+        elif mk == "generic":
+            thk = np.full((self.nx, self.ny), np.float32(t), dtype=np.float32)
         else:
-            # Step coverage: line-of-sight flux into deep, narrow recesses is reduced.
-            if mk == "ald":
-                k_ar = 0.0
-            elif mk == "pvd":
-                k_ar = 1.5 * (1.0 - float(np.clip(directionality, 0.0, 1.0))) + 0.5
-            else:
-                k_ar = 2.0 * float(np.clip(sticking, 0.0, 1.0)) * (1.0 - c)
-            f_b = 1.0
-            if k_ar > 0.0:
-                rim = _ldk_disc_max(h, float(np.clip(6.0 * t / dx, 2.0, 1024.0)))
-                depth = np.clip(rim - h, 0.0, None)
-                recess = depth > np.float32(max(t, dx))
-                if np.any(recess):
-                    w = 2.0 * _ldk_edt(recess, dx)
-                    ar = np.where(recess, depth / np.maximum(w, np.float32(dx)), np.float32(0.0))
-                    f_b = (1.0 / (1.0 + np.float32(k_ar) * ar)).astype(np.float32)
-            r_conf = c * t
-            h_new = _ldk_ball_dilate(h, r_conf, dx) if r_conf > 0.0 else h
-            h_new = h_new + np.float32((1.0 - c) * t) * f_b
-            if mk != "ald" and float(gap_fill_bias_nm) != 0.0:
-                h_new = h_new + np.float32(gap_fill_bias_nm) * np.clip(np.float32(1.0) - f_b, 0.0, 1.0) if isinstance(f_b, np.ndarray) else h_new
-            thk = np.clip(h_new - h, 0.0, None).astype(np.float32)
+            thk, void_lo, void_v, void_hi, n_void = self._deposit_film(h, t, mk, c, dirn, bias, float(sticking), float(temperature_c))
         if coverage_mask is not None:
-            thk = np.where(coverage_mask, thk, np.float32(0.0))
+            cm = coverage_mask.astype(bool, copy=False)
+            thk = np.where(cm, thk, np.float32(0.0))
+            if void_lo is not None:
+                void_lo = np.where(cm, void_lo, np.float32(0.0))
+                void_v = np.where(cm, void_v, np.float32(0.0))
+                void_hi = np.where(cm, void_hi, np.float32(0.0))
+                n_void = int(np.count_nonzero(void_v > 0.0))
         if float(thk.max()) <= 0.0:
             return {"added_nm_mean": 0.0}
         dop = {str(k): float(v) for k, v in (dopants or {}).items() if float(v) > 0.0}
+        if void_lo is not None and n_void > 0:
+            lo = np.where(void_v > 0.0, void_lo, thk).astype(np.float32)
+            hi = np.where(void_v > 0.0, void_hi, np.float32(0.0)).astype(np.float32)
+            vv = np.where(void_v > 0.0, void_v, np.float32(0.0)).astype(np.float32)
+        else:
+            lo, hi, vv = thk, None, None
         top = self.layers[-1] if self.layers else None
         if top is not None and top.mat == int(mat_id) and top.dopants == dop and top.tag != "resist":
-            self._set_thk(len(self.layers) - 1, self.thk(len(self.layers) - 1) + thk)
+            self._set_thk(len(self.layers) - 1, self.thk(len(self.layers) - 1) + lo)
         else:
-            self.layers.append(_LdkLayer(int(mat_id), thk, tag=mk, dopants=dop))
-            self._set_thk(len(self.layers) - 1, thk)
+            self.layers.append(_LdkLayer(int(mat_id), lo, tag=mk, dopants=dop))
+            self._set_thk(len(self.layers) - 1, lo)
+        if hi is not None:
+            # Sealed keyholes: film below, buried void, cap film above (only where the gap pinched off).
+            self.layers.append(_LdkLayer(0, vv, tag="void:pinch-off"))
+            self._set_thk(len(self.layers) - 1, vv)
+            self.layers.append(_LdkLayer(int(mat_id), hi, tag=mk, dopants=dop))
+            self._set_thk(len(self.layers) - 1, hi)
         self._clip_to_domain()
         self._touch()
-        return {"added_nm_mean": float(thk.mean()), "added_nm_max": float(thk.max()), "conformality": float(c)}
+        added = thk if hi is None else (lo + hi)
+        out = {"added_nm_mean": float(added.mean()), "added_nm_max": float(added.max()), "conformality": float(c)}
+        if hi is not None:
+            out["void_columns"] = float(n_void)
+            out["void_nm_max"] = float(vv.max())
+            out["void_volume_nm"] = float(vv.mean())
+        return out
 
+    def _deposit_film(
+        self, h: np.ndarray, t: float, mk: str, c: float, dirn: float, bias: float, sticking: float, temperature_c: float
+    ) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], int]:
+        """CVD / PVD / ALD film on a height map with step coverage and pinch-off.
+
+        Conformal part (fraction c): a growth front at distance r = c*t from the old surface. In a
+        recess of opening w the conformal rate decays with depth z below the rim as exp(-z/lam),
+        lam = L_t * w / 70 nm (L_t: transport length, the dense kernel's calibration at 70 nm).
+        Directional part: cos^p line-of-sight flux, reduced at the recess bottom by the visible
+        opening (_los_fraction). When the sidewall films meet at the rim before the recess is full
+        (opening half-width <= r), growth inside stops at that moment and the rest stays a buried
+        void (keyhole). ALD has lam = inf (no depth loss), so it closes as a seam without a void.
+        Returns (thickness, film_below_void, void, film_above_void, n_void_columns).
+        """
+        dx = self.dx
+        r = float(c * t)
+        t_dir = float((1.0 - c) * t)
+        if mk == "ald":
+            trans = math.inf
+            power = 1.0
+        elif mk == "pvd":
+            trans = (70.0 + 0.7 * 120.0 + 110.0 * (1.0 - float(np.clip(sticking, 0.02, 1.0)))) * 1.036 * 1.64
+            trans = float(np.clip(trans, 40.0, 900.0))
+            power = 1.0 + 8.0 * dirn
+        else:
+            trans = 180.0 + 0.75 * max(float(temperature_c) - 200.0, 0.0)
+            trans *= 1.0 / (1.0 + 1.2 * dirn)
+            trans *= (1.0 / (1.0 + abs(bias) / 350.0)) if bias < 0.0 else (1.0 + max(bias, 0.0) / 900.0)
+            trans = float(np.clip(trans, 60.0, 1500.0))
+            power = 1.0 + 5.0 * dirn
+        window = float(np.clip(math.ceil(max(2.0 * r, 4.0 * dx, 60.0) / dx), 3.0, 512.0))
+        cap = float(window * dx + 2.0 * dx)
+        geo = self._recess_maps(h, window, cap)
+        env = _ldk_ball_dilate(h, r, dx) if r > 0.0 else h
+        if "d" not in geo:
+            thk = (env - h + np.float32(t_dir)).astype(np.float32)
+            return np.clip(thk, 0.0, None), None, None, None, 0
+        rim, depth, recess, d, half = geo["rim"], geo["depth"], geo["recess"], geo["d"], geo["half"]
+        width = np.minimum(2.0 * half, np.float32(1e7))
+        if math.isinf(trans):
+            F_bot = np.ones_like(depth)
+            F_avg = F_bot
+            lam = None
+        else:
+            lam = (np.float32(trans) * np.maximum(width, np.float32(dx)) / np.float32(70.0)).astype(np.float32)
+            F_bot = np.exp(-depth / lam).astype(np.float32)
+            if bias > 0.0:
+                F_bot = F_bot * (np.float32(1.0) + np.float32(0.55) * np.tanh(depth / np.float32(max(bias, dx))))
+            with np.errstate(divide="ignore", invalid="ignore"):
+                F_avg = np.where(depth > 1e-3, lam / np.maximum(depth, 1e-3) * (1.0 - np.exp(-depth / lam)), 1.0).astype(np.float32)
+        f_bot = np.where(recess, self._los_fraction(depth, width, power), np.float32(1.0)).astype(np.float32)
+        depth_env = np.clip(rim - env, 0.0, None)
+        f_env = np.where(recess, self._los_fraction(depth_env, width, power), np.float32(1.0)).astype(np.float32)
+        # Open recess: sidewall-film columns fill to the envelope, the others carry the bottom film.
+        side = (d - np.float32(0.5 * dx)) <= np.float32(r) * F_avg
+        thk_env = env - h + np.float32(t_dir) * f_env
+        thk_bot = np.float32(r) * F_bot + np.float32(t_dir) * f_bot
+        thk = np.where(recess & ~side, np.minimum(thk_bot, thk_env), thk_env).astype(np.float32)
+        if r <= 0.0 or lam is None:
+            return np.clip(thk, 0.0, None), None, None, None, 0
+        # Pinch-off: the opening closes at the rim at nominal fraction s_c of the step.
+        gap = half - np.float32(0.5 * dx)
+        seal = recess & (gap <= np.float32(r)) & (gap > 0.0)
+        if not np.any(seal):
+            return np.clip(thk, 0.0, None), None, None, None, 0
+        s_c = np.clip(gap / np.float32(max(r, 1e-6)), 0.0, 1.0)
+        b_s = s_c * (np.float32(r) * F_bot + np.float32(t_dir) * f_bot)
+        dd = np.maximum(d - np.float32(0.5 * dx), np.float32(1e-3))
+        ratio = np.maximum(gap, dd) / dd
+        depth_cap = lam * np.log(ratio)  # depth below the rim reached by the sidewall film at s_c
+        z_cap = rim - depth_cap
+        top_final = env + np.float32(t_dir)
+        v = z_cap - (h + b_s)
+        is_void = seal & (v >= np.float32(0.5 * dx)) & (top_final - z_cap >= np.float32(0.25 * dx))
+        n_void = int(np.count_nonzero(is_void))
+        if n_void == 0:
+            return np.clip(thk, 0.0, None), None, None, None, 0
+        thk = np.where(seal & ~is_void, top_final - h, thk).astype(np.float32)
+        lo = np.where(is_void, b_s, np.float32(0.0)).astype(np.float32)
+        vv = np.where(is_void, v, np.float32(0.0)).astype(np.float32)
+        hi = np.where(is_void, top_final - z_cap, np.float32(0.0)).astype(np.float32)
+        return np.clip(thk, 0.0, None), lo, vv, hi, n_void
 
     # -- etch ---------------------------------------------------------------------------------
     def etch(
@@ -8412,49 +8795,270 @@ class LayeredDomainKernel:
 
     # -- CMP ----------------------------------------------------------------------------------
     def cmp(self, target_height_nm: float, pressure_psi: float, time_s: float, preston: float, rel_lut: np.ndarray, chem_lut: np.ndarray) -> Dict[str, float]:
-        """Pad-contact + pattern-density CMP on continuous heights (same model as the dense kernel)."""
+        """Pad-contact + pattern-density CMP on continuous heights (same model as the dense kernel).
+
+        Only layers whose top lies above the target somewhere can lose material; they are copied once
+        into a mutable stack. Each column keeps its top solid layer's thickness, rate, chemistry factor
+        and bottom height in flat arrays, so a polish step is three band-parallel passes of plain
+        array arithmetic plus two sigma-independent Gaussians; only columns that polish through a
+        layer walk down the stack. Removal never goes below the target height; buried voids reached
+        from above open at no cost and an unlisted material (rate 0) stops the column.
+        """
         if time_s <= 0.0:
             return {}
         dx = self.dx
+        nx, ny = self.nx, self.ny
         h0 = self.surface().copy()
-        target = np.float32(max(target_height_nm, 0.0))
+        target = float(max(target_height_nm, 0.0))
         plan_len = float(np.clip(1400.0 + 15.0 * float(pressure_psi), 400.0, 6500.0))
         sig_px = float(np.clip(plan_len / max(dx * 2.355, 1e-6), 0.6, 4096.0))
         pad_thr = float(max(np.clip(plan_len * 0.03, 10.0, 120.0), 3.0 * dx))
         steps = int(np.clip(math.ceil(float(time_s) / 2.0), 8, 60))
         dt = float(time_s) / steps
-        asp_ref = max(dx, 1.0)
+        asp_ref = float(max(dx, 1.0))
+        P = float(pressure_psi)
+        tgt = np.float32(target)
+        f0, f1, eps = np.float32(0.0), np.float32(1.0), np.float32(1e-4)
+
+        # Lowest layer whose top is above the target somewhere; nothing below it can be removed.
+        acc = np.zeros((nx, ny), dtype=np.float32)
+        i0 = -1
+        z0 = acc
+        for i, L in enumerate(self.layers):
+            t = L.thk
+            before = acc
+            acc = acc + (t if isinstance(t, np.ndarray) else np.float32(t))
+            pos = (t > 0.0) if isinstance(t, np.ndarray) else (float(t) > 0.0)
+            if np.any((acc > tgt) & pos):
+                i0, z0 = i, before
+                break
+        if i0 < 0:
+            return {"removed_nm_mean": 0.0, "removed_nm_max": 0.0, "final_top_nm_max": float(h0.max())}
+        base_h = np.zeros((nx, ny), dtype=np.float32)
+        base_m = np.zeros((nx, ny), dtype=np.int32)
+        acc_b = np.zeros((nx, ny), dtype=np.float32)
+        for L in self.layers[:i0]:
+            t = L.thk
+            acc_b = acc_b + (t if isinstance(t, np.ndarray) else np.float32(t))
+            if L.mat == 0:
+                continue
+            if isinstance(t, np.ndarray):
+                pos = t > 0.0
+                np.copyto(base_h, acc_b, where=pos)
+                base_m[pos] = int(L.mat)
+            elif float(t) > 0.0:
+                base_h[:] = acc_b
+                base_m[:] = int(L.mat)
+        del acc, acc_b
+        z0 = np.broadcast_to(np.asarray(z0, dtype=np.float32), (nx, ny))
+        cand = list(range(i0, len(self.layers)))
+        kc = len(cand)
+        mats = [int(self.layers[i].mat) for i in cand]
+        rates = [float(rel_lut[m]) if 0 <= m < rel_lut.size else 0.0 for m in mats]
+        chems = [float(chem_lut[m]) if 0 <= m < chem_lut.size else 1.0 for m in mats]
+        T3 = np.empty((kc, nx, ny), dtype=np.float32)
+        for k, i in enumerate(cand):
+            T3[k] = self.thk(i)
+        rel_c = np.asarray(rel_lut, dtype=np.float32)
+
+        # Per-column state of the top solid layer (k = -1: top solid lies below the candidates).
+        h = np.empty((nx, ny), dtype=np.float32)
+        zb = np.empty((nx, ny), dtype=np.float32)  # bottom of the top layer (exact running sum)
+        ttop = np.empty((nx, ny), dtype=np.float32)
+        rtop = np.empty((nx, ny), dtype=np.float32)
+        ctop = np.empty((nx, ny), dtype=np.float32)
+        topk = np.empty((nx, ny), dtype=np.int16)
+        W = np.empty((nx, ny), dtype=np.float32)
+
+        def state_band(lo: int, hi: int) -> None:
+            kb = np.full((hi - lo, ny), -1, dtype=np.int16)
+            zbb = base_h[lo:hi].copy()
+            a = np.array(z0[lo:hi], dtype=np.float32, copy=True)
+            for k in range(kc):
+                t = T3[k, lo:hi]
+                if mats[k] != 0:
+                    pos = t > 0.0
+                    np.copyto(zbb, a, where=pos)
+                    np.copyto(kb, np.int16(k), where=pos)
+                a += t
+            tt = np.zeros((hi - lo, ny), dtype=np.float32)
+            rr = np.zeros((hi - lo, ny), dtype=np.float32)
+            cc = np.ones((hi - lo, ny), dtype=np.float32)
+            for k in range(kc):
+                if mats[k] == 0:
+                    continue
+                sel = kb == k
+                np.copyto(tt, T3[k, lo:hi], where=sel)
+                np.copyto(rr, np.float32(rates[k]), where=sel)
+                np.copyto(cc, np.float32(chems[k]), where=sel)
+            zb[lo:hi] = zbb
+            ttop[lo:hi] = tt
+            rtop[lo:hi] = rr
+            ctop[lo:hi] = cc
+            topk[lo:hi] = kb
+            np.add(zbb, tt, out=h[lo:hi])
+
+        def counts(lo: int, hi: int) -> Tuple[int, int]:
+            act = h[lo:hi] > tgt
+            return int(np.count_nonzero(act)), int(np.count_nonzero(act & (rtop[lo:hi] > f0)))
+
+        def weight_band(lo: int, hi: int) -> Tuple[float, int]:
+            hb = h[lo:hi]
+            act = hb > tgt
+            pb = pad[lo:hi]
+            asp = np.clip(hb - pb, 0.0, None) * act
+            dens_bias = f1 + np.float32(0.35) * (f1 - np.clip(dens[lo:hi], 0.08, 0.98))
+            gap = pb - hb
+            contact = np.where(gap > 0.0, np.clip(f1 - gap / np.float32(pad_thr), 0.0, 1.0), f1) * act
+            cm = contact > 0.0
+            w = (contact * np.float32(0.25) + np.power(np.clip(asp / np.float32(asp_ref), 0.0, 10.0), np.float32(1.6))) * dens_bias
+            np.copyto(w, np.float32(-1.0), where=~cm)
+            W[lo:hi] = w
+            return float(np.sum(w, where=cm, dtype=np.float64)), int(np.count_nonzero(cm))
+
+        def pnorm_band(lo: int, hi: int) -> float:
+            w = W[lo:hi]
+            pm = np.clip(np.float32(P) * w / np.float32(mean_w), 0.0, np.float32(6.0 * P))
+            return float(np.sum(pm, where=w >= 0.0, dtype=np.float64))
+
+        def state_cols(gi: np.ndarray, gj: np.ndarray) -> None:
+            """Exact top-layer state for a set of columns (same running sums as state_band)."""
+            n = gi.size
+            kb = np.full(n, -1, dtype=np.int16)
+            zbb = base_h[gi, gj].astype(np.float32, copy=True)
+            a = np.asarray(z0[gi, gj], dtype=np.float32).copy()
+            tt = np.zeros(n, dtype=np.float32)
+            for k in range(kc):
+                t = T3[k, gi, gj]
+                if mats[k] != 0:
+                    pos = t > 0.0
+                    zbb[pos] = a[pos]
+                    kb[pos] = k
+                    tt[pos] = t[pos]
+                a += t
+            rr = np.zeros(n, dtype=np.float32)
+            cc = np.ones(n, dtype=np.float32)
+            for k in np.unique(kb[kb >= 0]):
+                sel = kb == k
+                rr[sel] = np.float32(rates[int(k)])
+                cc[sel] = np.float32(chems[int(k)])
+            zb[gi, gj] = zbb
+            ttop[gi, gj] = tt
+            rtop[gi, gj] = rr
+            ctop[gi, gj] = cc
+            topk[gi, gj] = kb
+            h[gi, gj] = zbb + tt
+
+        def walk(gi: np.ndarray, gj: np.ndarray, k: np.ndarray, z: np.ndarray, b: np.ndarray) -> None:
+            """Continue polishing columns whose top layer was consumed, layer by layer downward."""
+            while gi.size:
+                n_gi: List[np.ndarray] = []
+                n_gj: List[np.ndarray] = []
+                n_k: List[np.ndarray] = []
+                n_z: List[np.ndarray] = []
+                n_b: List[np.ndarray] = []
+                for kk in np.unique(k):
+                    kk = int(kk)
+                    sel = k == kk
+                    ii, jj, zz, bb = gi[sel], gj[sel], z[sel], b[sel]
+                    tt = T3[kk, ii, jj]
+                    live = bb > np.float32(1e-6)
+                    m = mats[kk]
+                    if m == 0:
+                        opn = live & (tt > 0.0)
+                        if opn.any():
+                            T3[kk, ii[opn], jj[opn]] = 0.0
+                        cont = np.ones(ii.size, dtype=bool)
+                    elif rates[kk] <= 0.0:
+                        cont = ~(tt > 0.0)
+                    else:
+                        r = np.float32(rates[kk])
+                        dd = np.where(live & (tt > 0.0), np.minimum(tt, np.minimum(bb * r, np.maximum(zz - tgt, f0))), f0)
+                        tn = tt - dd
+                        tn[tn < eps] = 0.0
+                        T3[kk, ii, jj] = tn
+                        bb = bb - dd / r
+                        cont = ~(tn > eps)
+                    if kk > 0 and cont.any():
+                        n_gi.append(ii[cont])
+                        n_gj.append(jj[cont])
+                        n_k.append(np.full(int(cont.sum()), kk - 1, dtype=np.int32))
+                        n_z.append(zz[cont] - tt[cont])
+                        n_b.append(bb[cont])
+                if not n_gi:
+                    break
+                gi, gj, k = np.concatenate(n_gi), np.concatenate(n_gj), np.concatenate(n_k)
+                z, b = np.concatenate(n_z), np.concatenate(n_b)
+
+        def remove_band(lo: int, hi: int) -> Tuple[int, int]:
+            w = W[lo:hi]
+            hb = h[lo:hi]
+            rr = rtop[lo:hi]
+            ok = (w >= 0.0) & (hb > tgt) & (rr > f0)
+            pm = np.clip(np.float32(P) * w / np.float32(mean_w), 0.0, np.float32(6.0 * P)) * np.float32(p_scale)
+            bud = np.where(ok, np.float32(preston) * pm * ctop[lo:hi] * np.float32(dt), f0)
+            live = bud > np.float32(1e-6)
+            if live.any():
+                tt = ttop[lo:hi]
+                rs = np.where(rr > f0, rr, f1)
+                d = np.where(live, np.minimum(tt, np.minimum(bud * rr, np.maximum(hb - tgt, f0))), f0)
+                tn = tt - d
+                np.copyto(tn, f0, where=tn < eps)
+                changed = d > f0
+                kb = topk[lo:hi]
+                for k in range(kc):
+                    if mats[k] != 0 and rates[k] > 0.0:
+                        np.copyto(T3[k, lo:hi], tn, where=changed & (kb == k))
+                np.copyto(tt, tn, where=changed)
+                np.add(zb[lo:hi], tt, out=h[lo:hi])
+                spill = changed & (tn <= f0)
+                if spill.any():
+                    ri, cj = np.nonzero(spill)
+                    gi = (ri + lo).astype(np.intp)
+                    b2 = (bud - d / rs)[ri, cj]
+                    k2 = kb[ri, cj].astype(np.int32) - 1
+                    z2 = zb[lo:hi][ri, cj].astype(np.float32, copy=True)
+                    has = k2 >= 0
+                    if has.any():
+                        walk(gi[has], cj[has], k2[has], z2[has], b2[has])
+                    state_cols(gi, cj)
+            return counts(lo, hi)
+
+        plan = _ldk_gauss_plan((nx, ny), sig_px)
+
+        def gauss(a: np.ndarray) -> np.ndarray:
+            if plan is not None:
+                return _ldk_gauss_apply(plan, a)
+            return _fast_gaussian_filter(a, sig_px, mode="nearest")
+
+        _ldk_run(state_band, nx, min_rows=16)
+        parts = _ldk_run(counts, nx, min_rows=16)
+        n_act = sum(p[0] for p in parts)
+        n_rem = sum(p[1] for p in parts)
         for _ in range(steps):
-            h = self.surface()
-            active = h > target
-            if not np.any(active):
+            if n_act == 0 or n_rem == 0:
                 break
-            rel_top = rel_lut[np.clip(self.top_material(), 0, rel_lut.size - 1)]
-            removable = active & (rel_top > 0.0)
-            if not np.any(removable):
+            pad = gauss(h)
+            dens = gauss((h > tgt).astype(np.float32))
+            parts_w = _ldk_run(weight_band, nx, min_rows=16)
+            n_cm = sum(p[1] for p in parts_w)
+            if n_cm == 0:
                 break
-            pad = _fast_gaussian_filter(h, sig_px, mode="nearest")
-            asperity = np.clip(h - pad, 0.0, None) * active
-            dens = _fast_gaussian_filter(active.astype(np.float32), sig_px, mode="nearest")
-            dens_bias = np.float32(1.0) + np.float32(0.35) * (np.float32(1.0) - np.clip(dens, 0.08, 0.98))
-            gap = pad - h
-            contact = np.where(gap > 0.0, np.clip(np.float32(1.0) - gap / np.float32(pad_thr), 0.0, 1.0), np.float32(1.0)) * active
-            cmask = contact > 0.0
-            if not np.any(cmask):
-                break
-            weight = (contact * np.float32(0.25) + np.power(np.clip(asperity / np.float32(asp_ref), 0.0, 10.0), np.float32(1.6))) * dens_bias
-            mean_w = float(weight[cmask].mean())
+            mean_w = sum(p[0] for p in parts_w) / n_cm
             if not math.isfinite(mean_w) or mean_w <= 1e-12:
                 break
-            pmap = np.clip(np.float32(pressure_psi) * weight / np.float32(mean_w), 0.0, np.float32(6.0 * pressure_psi))
-            mean_p = float(pmap[cmask].mean())
-            if mean_p > 1e-9:
-                pmap *= np.float32(pressure_psi / mean_p)
-            chem = chem_lut[np.clip(self.top_material(), 0, chem_lut.size - 1)]
-            budget = np.where(removable & cmask, np.float32(preston) * pmap * chem * np.float32(dt), np.float32(0.0))
-            if float(budget.max()) <= 1e-6:
-                continue
-            self._remove_top_down(budget.astype(np.float32), rel_lut, depth_limit=np.clip(h - target, 0.0, None))
+            mean_p = sum(_ldk_run(pnorm_band, nx, min_rows=16)) / n_cm
+            p_scale = (P / mean_p) if mean_p > 1e-9 else 1.0
+            parts = _ldk_run(remove_band, nx, min_rows=16)
+            n_act = sum(p[0] for p in parts)
+            n_rem = sum(p[1] for p in parts)
+        # Release the work arrays before compaction (rebinding, not del: the band helpers close over them).
+        W = zb = ttop = rtop = ctop = topk = None
+        for k, i in enumerate(cand):
+            self._set_thk(i, T3[k])
+        T3 = None
+        self._compact()
+        self._touch()
         self.clip_dopants_to_surface()
         rem = np.clip(h0 - self.surface(), 0.0, None)
         return {"removed_nm_mean": float(rem.mean()), "removed_nm_max": float(rem.max()), "final_top_nm_max": float(self.surface().max())}
@@ -11428,7 +12032,8 @@ class ProcessModel:
             return
         if self.layered is not None:
             self._ldk_deposit(material_name, float(thickness_nm), method, coverage, float(directionality), float(gap_fill_bias_nm), float(sticking),
-                              dopant_element, float(dopant_concentration_cm3 or 0.0), epi_seed_material_ids, epi_seed_surface_groups, epi_seed_tags)
+                              dopant_element, float(dopant_concentration_cm3 or 0.0), epi_seed_material_ids, epi_seed_surface_groups, epi_seed_tags,
+                              temperature_c=float(temperature_c))
             return
         mat_id = self.material_db.id_for(material_name)
         material = self.material_db.material(mat_id)
@@ -11449,6 +12054,7 @@ class ProcessModel:
             cov_frac = 0.0
         pre_height = self.height_map.copy()
         start_time = time.perf_counter()
+        self._dep_pinchoff_note = ""
 
         added_voxels = 0
         method_key = method.lower()
@@ -11584,6 +12190,8 @@ class ProcessModel:
                 )
             except Exception:
                 dopant_note = ""
+        dopant_note = dopant_note + str(getattr(self, "_dep_pinchoff_note", "") or "")
+        self._dep_pinchoff_note = ""
         self._log(
             "Deposit {} {:.1f} nm via {} | Δvoxels={} topΔ mean={:.2f} nm p90={:.2f} nm σ={:.2f} nm cols={}/{} | field mean={:.2f} nm σ={:.2f} nm ({:.1f}%) ({:.1f} ms){}".format(
                 material_name,
@@ -12318,6 +12926,116 @@ class ProcessModel:
         base = 35.0 / mismatch
         return float(np.clip(base, 8.0, 800.0))
 
+    # -- deposition with step coverage and pinch-off (dense kernel) ----------------------------
+    def _dep_conformal_fill(
+        self,
+        material_id: int,
+        coverage_mask: np.ndarray,
+        thickness_nm: float,
+        *,
+        pad_nm: float,
+        transport_nm: float,
+        bias_nm: float = 0.0,
+    ) -> int:
+        """Conformal film of nominal thickness r with depth-dependent step coverage and pinch-off.
+
+        The growth front reaches distance r*F (+ pad_nm, each method's sub-voxel calibration) from
+        the solid. F = exp(-depth/lam), depth below the local rim, lam = transport_nm * w / 70 nm with
+        w the local opening width (same model as the layered kernel); transport_nm = inf (ALD) gives
+        F = 1. A void cell is filled only while it is still connected to the gas above: once the
+        films meet across an opening, the space below stays a sealed void (keyhole).
+        """
+        r = float(thickness_nm)
+        if r <= 0.0 or not np.any(coverage_mask):
+            return 0
+        vox = float(max(self.voxel_size_nm, 1e-6))
+        nx, ny, nz = (int(v) for v in self.grid.shape)
+        pad_xy = int(np.clip(math.ceil(r / vox) + 3.0, 4.0, 96.0))
+        xs_cov, ys_cov = np.where(coverage_mask)
+        x0 = max(0, int(xs_cov.min()) - pad_xy)
+        x1 = min(nx, int(xs_cov.max()) + 1 + pad_xy)
+        y0 = max(0, int(ys_cov.min()) - pad_xy)
+        y1 = min(ny, int(ys_cov.max()) + 1 + pad_xy)
+        hm = np.clip(self.height_map[x0:x1, y0:y1].astype(np.int32, copy=False), 0, nz)
+        finite = bool(math.isfinite(float(transport_nm)))
+        boost_max = 1.55 if (finite and bias_nm > 1e-6) else 1.0
+        reach_nm = r * boost_max + float(pad_nm) + vox
+        z_hi = int(min(nz, int(hm.max()) + int(math.ceil(reach_nm / vox)) + 2))
+        if z_hi <= 0:
+            return 0
+        void = self.grid[x0:x1, y0:y1, :z_hi] == 0
+        if not np.any(void):
+            return 0
+        cov = coverage_mask[x0:x1, y0:y1].astype(bool, copy=False)
+        # Voids sealed before this step are never reached by the gas.
+        if bool(np.any((~void).sum(axis=2, dtype=np.int32) < hm)):
+            void = _ldk_reachable(void, cov & void[:, :, -1])
+            if not np.any(void):
+                return 0
+        idx = np.flatnonzero(void.any(axis=(0, 1)))
+        z_lo = max(0, int(idx[0]) - 1)
+        vs = np.ascontiguousarray(void[:, :, z_lo:z_hi])
+        del void
+        if _scipy_ndimage is not None:
+            dist = _ldk_edt_capped(vs, vox, reach_nm + vox)
+        else:
+            dist = _euclidean_distance_transform(~vs, vox).astype(np.float32)
+        eff: Any = np.float32(r)
+        if finite:
+            window = float(np.clip(math.ceil(max(2.0 * r, 4.0 * vox, 60.0) / vox), 3.0, 512.0))
+            geo = _ldk_recess_geometry(hm.astype(np.float32) * np.float32(vox), vox, window, window * vox + 2.0 * vox)
+            if "half" in geo:
+                width = np.minimum(2.0 * geo["half"], np.float32(1e7))
+                lam = (np.float32(transport_nm) * np.maximum(width, np.float32(vox)) / np.float32(70.0)).astype(np.float32)
+                zc = ((np.arange(z_lo, z_hi, dtype=np.float32) + np.float32(0.5)) * np.float32(vox))[None, None, :]
+                depth = np.clip(geo["rim"][:, :, None] - zc, 0.0, None)
+                F = np.exp(-depth / lam[:, :, None])
+                if bias_nm > 1e-6:
+                    F *= np.float32(1.0) + np.float32(0.55) * np.tanh(depth / np.float32(max(bias_nm, vox)))
+                eff = (np.float32(r) * F).astype(np.float32, copy=False)
+                del depth, F
+        with np.errstate(divide="ignore", invalid="ignore"):
+            s = ((dist - np.float32(pad_nm)) / np.maximum(eff, np.float32(1e-6))).astype(np.float32, copy=False)
+        s[~vs] = np.inf
+        del dist
+        # Time bands of at most 0.75 voxel of front advance.
+        levels = int(np.clip(math.ceil(r * boost_max / (0.75 * vox)), 4, 16))
+        seed_top = cov & vs[:, :, -1]
+        fill, _cut = _ldk_sealed_fill(vs, s, seed_top, levels)
+        fill &= cov[:, :, None]
+        added = int(np.count_nonzero(fill))
+        if added == 0:
+            return 0
+        roi = (slice(x0, x1), slice(y0, y1), slice(z_lo, z_hi))
+        g = self.grid[roi]
+        g[fill] = np.uint16(material_id)
+        self._raise_height_map_from_mask(fill, roi=roi)
+        if _cut > 0:
+            left = vs & ~fill
+            sealed = left & ~_ldk_reachable(left, seed_top & left[:, :, -1])
+            n_sealed = int(np.count_nonzero(sealed))
+            if n_sealed > 0:
+                self._dep_pinchoff_note = str(getattr(self, "_dep_pinchoff_note", "") or "") + (
+                    " | pinch-off: sealed void {} voxels ({:.3g} nm^3)".format(n_sealed, n_sealed * vox ** 3)
+                )
+        return added
+
+    def _dep_los_factor(self, power: float) -> Optional[np.ndarray]:
+        """Line-of-sight fraction of a directional flux at each column top (1 on open field).
+
+        Used after the uniformity post-process, so trench and hole bottoms keep their aspect-ratio
+        loss instead of being renormalized to the field thickness.
+        """
+        vox = float(max(self.voxel_size_nm, 1e-6))
+        h = self.height_map.astype(np.float32) * np.float32(vox)
+        window = float(np.clip(math.ceil(60.0 / vox), 3.0, 512.0))
+        geo = _ldk_recess_geometry(h, vox, window, window * vox + 2.0 * vox)
+        if "half" not in geo:
+            return None
+        width = np.minimum(2.0 * geo["half"], np.float32(1e7))
+        f = _ldk_los_fraction(geo["depth"], width, float(power))
+        return np.where(geo["recess"], f, np.float32(1.0)).astype(np.float32, copy=False)
+
     def _deposit_ald(
         self,
         material_id: int,
@@ -12337,36 +13055,11 @@ class ProcessModel:
 
         added_voxels = 0
         if conformal_thickness_nm > 0.0:
-            pad_xy = int(np.clip(math.ceil(conformal_thickness_nm / voxel_nm) + 3.0, 4.0, 96.0))
-            xs_cov, ys_cov = np.where(coverage_mask)
-            x0 = max(0, int(xs_cov.min()) - pad_xy)
-            x1 = min(self.grid.shape[0], int(xs_cov.max()) + 1 + pad_xy)
-            y0 = max(0, int(ys_cov.min()) - pad_xy)
-            y1 = min(self.grid.shape[1], int(ys_cov.max()) + 1 + pad_xy)
-            roi = (slice(x0, x1), slice(y0, y1), slice(None))
-
-            grid_roi = self.grid[roi]
-            solid = grid_roi != 0
-            cov_roi = coverage_mask[roi[0], roi[1]].astype(bool, copy=False)
-            accessible_void = (~solid) & cov_roi[:, :, None]
-            # Only compute 3D reachability when internal voids/undercuts are present.
-            # (Keeps ALD fast on typical "open-from-top" trenches.)
-            try:
-                heights_roi = self.height_map[roi[0], roi[1]]
-                if bool(np.any(solid.sum(axis=2) < heights_roi)):
-                    accessible_void = self._accessible_void_from_top(entry_mask=coverage_mask, roi=roi)
-            except Exception:
-                try:
-                    accessible_void = self._accessible_void_from_top(entry_mask=coverage_mask, roi=roi)
-                except Exception:
-                    pass
-            dist_nm = _euclidean_distance_transform(solid, voxel_nm)
-            eff_thickness_nm = conformal_thickness_nm + 1e-6
-            deposit_mask = accessible_void & (dist_nm <= eff_thickness_nm)
-            if np.any(deposit_mask):
-                added_voxels += int(np.count_nonzero(deposit_mask))
-                grid_roi[deposit_mask] = np.uint16(material_id)
-                self._raise_height_map_from_mask(deposit_mask, roi=roi)
+            added_voxels += int(
+                self._dep_conformal_fill(
+                    material_id, coverage_mask, conformal_thickness_nm, pad_nm=0.5 * voxel_nm, transport_nm=math.inf
+                )
+            )
 
         if top_thickness_nm > 0.0:
             desired_layers = np.zeros_like(self.height_map, dtype=np.float32)
@@ -12414,37 +13107,8 @@ class ProcessModel:
         # Conformal (reaction + diffusion limited) growth: thickness decays with depth and can be
         # tuned to super-/sub-conformal behavior via gap_fill_bias_nm.
         if conformal_thickness_nm > 0.0:
-            pad_xy = int(np.clip(math.ceil(conformal_thickness_nm / voxel_nm) + 3.0, 4.0, 96.0))
-            xs_cov, ys_cov = np.where(coverage_mask)
-            x0 = max(0, int(xs_cov.min()) - pad_xy)
-            x1 = min(self.grid.shape[0], int(xs_cov.max()) + 1 + pad_xy)
-            y0 = max(0, int(ys_cov.min()) - pad_xy)
-            y1 = min(self.grid.shape[1], int(ys_cov.max()) + 1 + pad_xy)
-            roi = (slice(x0, x1), slice(y0, y1), slice(None))
-
-            grid_roi = self.grid[roi]
-            solid = grid_roi != 0
-            cov_roi = coverage_mask[roi[0], roi[1]].astype(bool, copy=False)
-            accessible_void = (~solid) & cov_roi[:, :, None]
-            # Reachability matters for undercuts / sealed voids; compute only when needed.
-            try:
-                heights_roi = self.height_map[roi[0], roi[1]]
-                if bool(np.any(solid.sum(axis=2) < heights_roi)):
-                    accessible_void = self._accessible_void_from_top(entry_mask=coverage_mask, roi=roi)
-            except Exception:
-                try:
-                    accessible_void = self._accessible_void_from_top(entry_mask=coverage_mask, roi=roi)
-                except Exception:
-                    pass
-            dist_nm = _euclidean_distance_transform(solid, voxel_nm)
-
-            z_ref = int(max(int(self.height_map.max()) - 1, 0))
-            nz = int(self.grid.shape[2])
-            depth_nm_z = (z_ref - np.arange(nz, dtype=np.float32)) * np.float32(voxel_nm)
-            depth_nm_z = np.clip(depth_nm_z, 0.0, None)
-
-            # Effective transport length (nm): higher temperature improves step coverage; higher
-            # directionality worsens it (more line-of-sight, less conformal).
+            # Effective transport length (nm) for a 70 nm opening: higher temperature improves step
+            # coverage; higher directionality worsens it (more line-of-sight, less conformal).
             transport_nm = 180.0 + 0.75 * max(float(temperature_c) - 200.0, 0.0)
             transport_nm *= 1.0 / (1.0 + 1.2 * dir_clamped)
             if bias_nm < -1e-6:
@@ -12452,20 +13116,17 @@ class ProcessModel:
             else:
                 transport_nm *= 1.0 + max(bias_nm, 0.0) / 900.0
             transport_nm = float(np.clip(transport_nm, 60.0, 1500.0))
-
-            atten_z = np.exp(-depth_nm_z / np.float32(max(transport_nm, 1e-6))).astype(np.float32, copy=False)
-            if bias_nm > 1e-6:
-                boost = 1.0 + 0.55 * np.tanh(depth_nm_z / np.float32(max(bias_nm, voxel_nm)))
-                atten_z = (atten_z * boost).astype(np.float32, copy=False)
-
-            eff_thickness_z = (np.float32(conformal_thickness_nm) * atten_z).astype(np.float32, copy=False)
-            # Distance-transform thresholds are evaluated at voxel centres; add a half-voxel padding so
-            # mean film thickness stays accurate on flat wafers (sub-voxel discretisation compensation).
-            deposit_mask = accessible_void & (dist_nm <= (eff_thickness_z[None, None, :] + (0.5 * voxel_nm)))
-            if np.any(deposit_mask):
-                added_voxels += int(np.count_nonzero(deposit_mask))
-                grid_roi[deposit_mask] = np.uint16(material_id)
-                self._raise_height_map_from_mask(deposit_mask, roi=roi)
+            # Half-voxel pad keeps the mean film thickness accurate on flat wafers.
+            added_voxels += int(
+                self._dep_conformal_fill(
+                    material_id,
+                    coverage_mask,
+                    conformal_thickness_nm,
+                    pad_nm=0.5 * voxel_nm,
+                    transport_nm=transport_nm,
+                    bias_nm=bias_nm,
+                )
+            )
 
         # Directional component: column-wise growth with depth penalty and local pattern loading.
         if directional_thickness_nm > 0.0:
@@ -12483,19 +13144,7 @@ class ProcessModel:
                     open_fraction = gaussian_blur_fft(open_fraction, density_sigma_px).astype(np.float32, copy=False)
             microloading = 1.0 / (0.35 + np.clip(open_fraction, 0.0, 1.0))
 
-            z_ref = int(max(int(self.height_map.max()) - 1, 0))
-            top_z = np.clip(self.height_map.astype(np.int32, copy=False) - 1, 0, self.grid.shape[2] - 1)
-            depth_nm_col = (z_ref - top_z).astype(np.float32, copy=False) * np.float32(voxel_nm)
-            depth_nm_col = np.clip(depth_nm_col, 0.0, None)
-            depth_len = 120.0 * (1.0 - 0.55 * dir_clamped)
-            if bias_nm < -1e-6:
-                depth_len *= 1.0 / (1.0 + abs(bias_nm) / 250.0)
-            elif bias_nm > 1e-6:
-                depth_len *= 1.0 + bias_nm / 650.0
-            depth_len = float(np.clip(depth_len, 30.0, 600.0))
-            depth_factor = np.exp(-depth_nm_col / np.float32(max(depth_len, 1e-6))).astype(np.float32, copy=False)
-
-            flux = (angular_factor * microloading * depth_factor).astype(np.float32, copy=False)
+            flux = (angular_factor * microloading).astype(np.float32, copy=False)
             mean_flux = float(flux[coverage_mask].mean()) if np.any(coverage_mask) else 1.0
             if not math.isfinite(mean_flux) or mean_flux <= 1e-9:
                 mean_flux = 1.0
@@ -12510,6 +13159,9 @@ class ProcessModel:
                 target_layers=float(directional_thickness_nm / voxel_nm),
                 smooth_nm=220.0,
             )
+            los = self._dep_los_factor(angular_power)
+            if los is not None:
+                desired_layers = (desired_layers * los).astype(np.float32, copy=False)
             added_voxels += int(
                 self._deposit_columnar_layers(material_id, coverage_mask, desired_layers, f"cvd-top:{material_id}")
             )
@@ -12552,46 +13204,15 @@ class ProcessModel:
         added_voxels = 0
         # Isotropic / re-emission component: surface-growth with depth attenuation.
         if conformal_thickness_nm > 0.0:
-            pad_xy = int(np.clip(math.ceil(conformal_thickness_nm / voxel_nm) + 3.0, 4.0, 96.0))
-            xs_cov, ys_cov = np.where(coverage_mask)
-            x0 = max(0, int(xs_cov.min()) - pad_xy)
-            x1 = min(self.grid.shape[0], int(xs_cov.max()) + 1 + pad_xy)
-            y0 = max(0, int(ys_cov.min()) - pad_xy)
-            y1 = min(self.grid.shape[1], int(ys_cov.max()) + 1 + pad_xy)
-            roi = (slice(x0, x1), slice(y0, y1), slice(None))
-
-            grid_roi = self.grid[roi]
-            solid = grid_roi != 0
-            cov_roi = coverage_mask[roi[0], roi[1]].astype(bool, copy=False)
-            accessible_void = (~solid) & cov_roi[:, :, None]
-            # Reachability matters for undercuts / re-entrant profiles; compute only when needed.
-            try:
-                heights_roi = self.height_map[roi[0], roi[1]]
-                if bool(np.any(solid.sum(axis=2) < heights_roi)):
-                    accessible_void = self._accessible_void_from_top(entry_mask=coverage_mask, roi=roi)
-            except Exception:
-                try:
-                    accessible_void = self._accessible_void_from_top(entry_mask=coverage_mask, roi=roi)
-                except Exception:
-                    pass
-            dist_nm = _euclidean_distance_transform(solid, voxel_nm)
-
-            z_ref = int(max(int(self.height_map.max()) - 1, 0))
-            nz = int(self.grid.shape[2])
-            depth_nm_z = (z_ref - np.arange(nz, dtype=np.float32)) * np.float32(voxel_nm)
-            depth_nm_z = np.clip(depth_nm_z, 0.0, None)
-
             penetration_nm = 70.0 + 0.7 * surface_diff_nm + 110.0 * (1.0 - sticking)
             penetration_nm *= 1.0 + 1.8 * resputter_prob
             penetration_nm *= 0.7 + 0.8 / (source_sigma + 0.25)
             penetration_nm = float(np.clip(penetration_nm, 40.0, 900.0))
-            atten_z = np.exp(-depth_nm_z / np.float32(max(penetration_nm, 1e-6))).astype(np.float32, copy=False)
-            eff_thickness_z = (np.float32(conformal_thickness_nm) * atten_z).astype(np.float32, copy=False)
-            deposit_mask = accessible_void & (dist_nm <= eff_thickness_z[None, None, :])
-            if np.any(deposit_mask):
-                added_voxels += int(np.count_nonzero(deposit_mask))
-                grid_roi[deposit_mask] = np.uint16(material_id)
-                self._raise_height_map_from_mask(deposit_mask, roi=roi)
+            added_voxels += int(
+                self._dep_conformal_fill(
+                    material_id, coverage_mask, conformal_thickness_nm, pad_nm=0.5 * voxel_nm, transport_nm=penetration_nm
+                )
+            )
 
         # Directional component: column-wise line-of-sight deposition with depth attenuation,
         # surface diffusion smoothing, and optional resputter redistribution.
@@ -12601,17 +13222,7 @@ class ProcessModel:
             angular_power = float(np.clip(1.0 + 6.5 / (source_sigma + 0.15), 2.0, 12.0))
             angular_factor = np.power(cos_incidence, np.float32(angular_power)).astype(np.float32, copy=False)
 
-            z_ref = int(max(int(self.height_map.max()) - 1, 0))
-            top_z = np.clip(self.height_map.astype(np.int32, copy=False) - 1, 0, self.grid.shape[2] - 1)
-            depth_nm_col = (z_ref - top_z).astype(np.float32, copy=False) * np.float32(voxel_nm)
-            depth_nm_col = np.clip(depth_nm_col, 0.0, None)
-
-            depth_len = 140.0 / (source_sigma + 0.15)
-            depth_len *= 0.8 + 0.7 * (1.0 - sticking) + 0.8 * resputter_prob
-            depth_len = float(np.clip(depth_len, 50.0, 900.0))
-            depth_factor = np.exp(-depth_nm_col / np.float32(max(depth_len, 1e-6))).astype(np.float32, copy=False)
-
-            flux = angular_factor * depth_factor
+            flux = angular_factor.astype(np.float32, copy=True)
             if resputter_prob > 1e-6:
                 heights = self.height_map.astype(np.float32, copy=False)
                 if _scipy_ndimage is not None:
@@ -12643,6 +13254,9 @@ class ProcessModel:
                 target_layers=float(directional_thickness_nm / voxel_nm),
                 smooth_nm=200.0,
             )
+            los = self._dep_los_factor(angular_power)
+            if los is not None:
+                desired_layers = (desired_layers * los).astype(np.float32, copy=False)
             added_voxels += int(
                 self._deposit_columnar_layers(material_id, coverage_mask, desired_layers, f"pvd-top:{material_id}")
             )
@@ -12939,6 +13553,31 @@ class ProcessModel:
         deposit_mask = (dist_seed >= 0) & (dist_seed < allowed_layers) & void
         if not np.any(deposit_mask):
             return 0
+        # Pinch-off: once facets from neighbouring seeds merge, the gas no longer reaches the space
+        # below and it stays a void (e.g. under merged source/drain epi).
+        if _scipy_ndimage is not None:
+            seed_top = cov_roi & void[:, :, -1]
+            reach0 = _ldk_reachable(void, seed_top)
+            zr = np.flatnonzero(reach0.any(axis=(0, 1)))
+            if zr.size:
+                zl = max(0, int(zr[0]) - 1)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    s_t = np.where(
+                        deposit_mask[:, :, zl:],
+                        (dist_seed[:, :, zl:].astype(np.float32) + np.float32(1.0))
+                        / np.maximum(allowed_layers[:, :, zl:].astype(np.float32), np.float32(1.0)),
+                        np.float32(np.inf),
+                    ).astype(np.float32, copy=False)
+                fill_s, _cut = _ldk_sealed_fill(
+                    np.ascontiguousarray(reach0[:, :, zl:]), s_t, seed_top & reach0[:, :, -1], int(np.clip(max_layers, 4, 24))
+                )
+                open_fill = np.zeros_like(deposit_mask)
+                open_fill[:, :, zl:] = fill_s
+                deposit_mask &= open_fill
+            else:
+                deposit_mask[:] = False
+            if not np.any(deposit_mask):
+                return 0
 
         added = int(np.count_nonzero(deposit_mask))
         grid_roi[deposit_mask] = np.uint16(material_id)
@@ -15864,9 +16503,7 @@ class ProcessModel:
             # Pad-conformance field (2D): pad follows a low-pass filtered height map.
             height_nm = heights.astype(np.float32, copy=False) * np.float32(voxel_nm)
             if _scipy_ndimage is not None:
-                pad_nm = _scipy_ndimage.gaussian_filter(height_nm, sigma=sigma_pixels, mode="nearest").astype(
-                    np.float32, copy=False
-                )
+                pad_nm = _fast_gaussian_filter(height_nm, sigma_pixels, mode="nearest")
             else:
                 pad_nm = gaussian_blur_fft(height_nm, sigma_pixels).astype(np.float32, copy=False)
 
@@ -15876,7 +16513,11 @@ class ProcessModel:
             asperity_nm *= active_mask.astype(np.float32, copy=False)
 
             # Pattern density term (erosion): sparse regions see higher effective pressure.
-            density_map = self._effective_density(active_mask, planarization_length_nm).astype(np.float32, copy=False)
+            if _scipy_ndimage is not None:
+                sig_d = float(np.clip(planarization_length_nm / max(voxel_nm * 2.355, 1e-6), 0.5, 160.0))
+                density_map = _fast_gaussian_filter(active_mask.astype(np.float32), sig_d, mode="nearest")
+            else:
+                density_map = self._effective_density(active_mask, planarization_length_nm).astype(np.float32, copy=False)
             dens_clamped = np.clip(density_map, np.float32(0.08), np.float32(0.98)).astype(np.float32, copy=False)
             density_bias = np.float32(1.0) + np.float32(0.35) * (np.float32(1.0) - dens_clamped)
 
@@ -20086,7 +20727,7 @@ class ProcessModel:
         self._log("Develop resist {:.1f}s, Mack mean rate {:.1f} nm/min [layered] cleared area {:.1f}%".format(
             float(time_s), st.get("mean_rate_nm_min", 0.0), 100.0 * st.get("cleared_frac", 0.0)))
 
-    def _ldk_deposit(self, material_name: str, thickness_nm: float, method: str, coverage: str, directionality: float, gap_fill_bias_nm: float, sticking: float, dopant_element: str, dopant_conc: float, seed_ids: Optional[Sequence[int]], seed_groups: Optional[Sequence[str]], seed_tags: Optional[Sequence[str]]) -> None:
+    def _ldk_deposit(self, material_name: str, thickness_nm: float, method: str, coverage: str, directionality: float, gap_fill_bias_nm: float, sticking: float, dopant_element: str, dopant_conc: float, seed_ids: Optional[Sequence[int]], seed_groups: Optional[Sequence[str]], seed_tags: Optional[Sequence[str]], temperature_c: float = 400.0) -> None:
         K = self.layered
         mat_id = int(self.material_db.id_for(material_name))
         cov_key = str(coverage or "").strip().lower()
@@ -20110,10 +20751,12 @@ class ProcessModel:
         dop = {}
         if dopant_element and float(dopant_conc or 0.0) > 0.0:
             dop = {self._dopant_element_symbol(dopant_element): float(dopant_conc)}
-        stats = K.deposit(mat_id, float(thickness_nm), mk, cov_mask, directionality=float(directionality), gap_fill_bias_nm=float(gap_fill_bias_nm), sticking=float(sticking), dopants=dop, seed_mask=seed_mask)
+        stats = K.deposit(mat_id, float(thickness_nm), mk, cov_mask, directionality=float(directionality), gap_fill_bias_nm=float(gap_fill_bias_nm), sticking=float(sticking), dopants=dop, seed_mask=seed_mask, temperature_c=float(temperature_c))
         self._ldk_sync_proxy()
         self._last_step_stats = {"kernel": "layered", **{f"deposit_{k}": v for k, v in stats.items()}}
         self._log("Deposition {} {:.1f} nm via {} [layered] mean added {:.2f} nm".format(material_name, float(thickness_nm), mk.upper(), float(stats.get("added_nm_mean", 0.0))))
+        if stats.get("void_columns"):
+            self._log("  pinch-off: sealed void in {:.0f} columns, max height {:.1f} nm".format(float(stats["void_columns"]), float(stats.get("void_nm_max", 0.0))))
 
     def _ldk_etch(self, target_material: str, chemistry: str, time_s: float, bias_nm: float, override_rate_ang_min: float, selectivity_to_resist: float, sidewall_deg: float, co_sel: Optional[Dict[int, float]], neutral_flux_scale: float, passivation_rate: float, stop_on_material: Any, pressure_mtorr: float = 15.0, bias_voltage_v: float = 180.0) -> None:
         """Dense-kernel etch physics on the layered stack.
@@ -38442,7 +39085,12 @@ class TcadAgentLoop:
             finish_reason = str(resp.get("finish_reason") or "").lower()
             thinking = str(resp.get("thinking") or "").strip()
             if thinking:
-                self._emit("thinking", thinking[-600:], round=rnd)
+                tail = thinking
+                if len(tail) > 600:
+                    tail = tail[-600:]
+                    cut = min([i for i in (tail.find(" "), tail.find("\n")) if 0 <= i < 80] or [0])
+                    tail = "…" + tail[cut:].lstrip()
+                self._emit("thinking", tail, round=rnd)
             if calls:
                 empty_streak = 0
                 self.messages.append({
@@ -38527,6 +39175,9 @@ class TcadAgentLoop:
                     })
                 continue
             # No tool calls.
+            if (finish_reason in {"length", "max_tokens"} or not content.strip()) and self.max_tokens < 32768:
+                self.max_tokens = int(min(32768, self.max_tokens * 2))
+                self._emit("status", f"Output limit raised to {self.max_tokens} tokens (reply was cut off or had no answer).")
             if finish_reason in {"length", "max_tokens"} and length_nudges < 3:
                 length_nudges += 1
                 if content.strip():
@@ -64048,7 +64699,7 @@ def _webui_worker_main(
 
         base_sig = _sig(steps)
         todo = TakTodoManager()
-        budget_default = (int(rounds) + 1) if kind in {"iterate", "refine"} else 3
+        budget_default = (int(rounds) + 1) if kind in {"iterate", "refine"} else 6
         try:
             run_budget = int(payload.get("run_budget", budget_default))
         except Exception:
@@ -88607,6 +89258,17 @@ function stopAgentProgressPolling(clear = false) {
 
 async function pollAgentProgressOnce() {
   if (!_agentEnabled()) return;
+  // One request at a time: overlapping polls carry the same cursor and would append the same events twice.
+  if (state._agentProgressInflight) return;
+  state._agentProgressInflight = true;
+  try {
+    await _pollAgentProgressOnceInner();
+  } finally {
+    state._agentProgressInflight = false;
+  }
+}
+
+async function _pollAgentProgressOnceInner() {
   const since = Number.isFinite(state.agentProgressSince) ? state.agentProgressSince : 0;
   const resp = await apiGet(`/api/agent/progress?since=${encodeURIComponent(String(since))}`, 8000);
   if (!resp || !resp.ok) return;
@@ -88628,12 +89290,21 @@ async function pollAgentProgressOnce() {
     merged[k] = prog[k];
   }
   const newEvents = Array.isArray(prog.events) ? prog.events : [];
-  let maxSeq = since;
+  let maxSeq = Number.isFinite(state.agentProgressSince) ? state.agentProgressSince : since;
   let all = Array.isArray(merged.events) ? merged.events.slice() : [];
+  const seen = new Set();
+  for (const ev of all) {
+    const q = ev && typeof ev === 'object' ? parseInt(ev.seq, 10) : NaN;
+    if (Number.isFinite(q)) seen.add(q);
+  }
   for (const ev of newEvents) {
     if (!ev || typeof ev !== 'object') continue;
     const seq = parseInt(ev.seq, 10);
-    if (Number.isFinite(seq)) maxSeq = Math.max(maxSeq, seq);
+    if (Number.isFinite(seq)) {
+      if (seen.has(seq)) continue;
+      seen.add(seq);
+      maxSeq = Math.max(maxSeq, seq);
+    }
     all.push(ev);
   }
   if (all.length > 160) all = all.slice(all.length - 160);
