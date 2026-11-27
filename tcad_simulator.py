@@ -87,6 +87,10 @@ try:  # optional accelerated distance transforms
     from scipy import ndimage as _scipy_ndimage  # type: ignore
 except Exception:  # pragma: no cover
     _scipy_ndimage = None
+try:  # optional multi-threaded FFT (band-limited Hopkins imaging)
+    import scipy.fft as _scipy_fft  # type: ignore
+except Exception:  # pragma: no cover
+    _scipy_fft = None
 try:  # optional native multi-thread JIT kernels
     import numba as _numba  # type: ignore
 except Exception:  # pragma: no cover
@@ -7143,6 +7147,19 @@ def _tcad_snapshot_estimate_bytes(snapshot: Any) -> int:
                 total += int(len(data))
                 return
 
+    if str(snapshot.get("kernel", "")) == "layered":
+        lk = snapshot.get("layered") if isinstance(snapshot.get("layered"), dict) else {}
+        for L in lk.get("layers", []) or []:
+            if isinstance(L, dict):
+                _add(L.get("thk"))
+        for d in lk.get("dopants", []) or []:
+            if isinstance(d, dict):
+                for k in ("cls", "profiles", "valid_top", "damage", "active_cap"):
+                    _add(d.get(k))
+        _add(lk.get("latent_dose"))
+        _add(lk.get("latent_peb"))
+        return int(total)
+
     # Core payloads.
     _add(snapshot.get("grid_payload"))
     for k in (
@@ -7378,6 +7395,1485 @@ def _rasterize_polygons(
 # ---------------------------------------------------------------------------
 
 
+
+# ---------------------------------------------------------------------------
+# Large-domain support: read-only consumers delegate to the dense view model.
+# ---------------------------------------------------------------------------
+from functools import wraps as _ldk_wraps
+
+
+def _ldk_view_delegate(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Run a coordinate-aware read-only ProcessModel method on the dense proxy in layered mode.
+
+    The proxy carries a grid and voxel size that agree with each other, so meshes, boxes,
+    metrology and exports keep their physical scale while the declared domain stays huge.
+    """
+    name = fn.__name__
+
+    @_ldk_wraps(fn)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        proxy = getattr(self, "_ldk_proxy", None)
+        if getattr(self, "layered", None) is not None and proxy is not None and proxy is not self:
+            return getattr(proxy, name)(*args, **kwargs)
+        return fn(self, *args, **kwargs)
+
+    return wrapper
+
+
+# =============================================================================
+# Large-domain layered kernel (column-interval representation)
+# =============================================================================
+#
+# The dense ProcessModel stores one uint16 per voxel plus float fields per voxel, so memory and
+# most step costs grow with nx*ny*nz. The layered kernel below stores, for every lateral column,
+# the thickness of each deposited layer (a column-interval encoding of z). Memory and per-step cost
+# then grow with nx*ny*L (L = number of layers, typically 5..40) and do not depend on nz.
+# Vertical physics (implant ranges, dopant diffusion, Deal-Grove growth, resist development) runs
+# once per unique column class instead of once per column. Lateral physics uses 2D maps
+# (distance transforms, max filters, sigma-independent Gaussian filters).
+#
+# ProcessModel switches to this kernel automatically above LARGE_DOMAIN_VOXEL_THRESHOLD voxels and
+# keeps a small dense "proxy" model (materialized from the layers) for preview, slices and the
+# existing metrology code.
+
+LARGE_DOMAIN_VOXEL_THRESHOLD = int(float(os.environ.get("TCAD_LARGE_DOMAIN_VOXELS", "16000000") or 16000000))
+LARGE_DOMAIN_PROXY_VOXELS = int(float(os.environ.get("TCAD_LARGE_PROXY_VOXELS", "6000000") or 6000000))
+# "auto" (default): dense below the threshold, layered above it. "dense" / "layered" force a kernel.
+LARGE_DOMAIN_KERNEL_MODE = str(os.environ.get("TCAD_KERNEL_MODE", "auto") or "auto").strip().lower()
+
+
+def _fast_gaussian_filter(
+    field: np.ndarray,
+    sigma: Union[float, Sequence[float]],
+    *,
+    mode: str = "nearest",
+    cval: float = 0.0,
+    exact_below: float = 3.0,
+) -> np.ndarray:
+    """Gaussian filter whose cost does not grow with sigma.
+
+    Axes with sigma <= exact_below use scipy's FIR Gaussian. Wider axes are block-averaged by an
+    integer factor f ~ sigma/2, filtered at the coarse scale and linearly interpolated back. Block
+    averaging and linear interpolation add about f^2/4 voxel^2 of variance; the coarse sigma is
+    reduced by that amount, so the effective width matches sigma to within a few percent.
+    """
+    arr = np.asarray(field)
+    if arr.ndim == 0 or arr.size == 0:
+        return arr.astype(np.float32, copy=True)
+    if np.isscalar(sigma):
+        sig = [float(sigma)] * arr.ndim
+    else:
+        sig = [float(s) for s in sigma]
+    sig = [max(0.0, s) for s in sig]
+    work = arr.astype(np.float32, copy=False)
+    if _scipy_ndimage is None:
+        if arr.ndim == 2 and sig[0] == sig[1]:
+            return gaussian_blur_fft(work.astype(np.float64), sig[0]).astype(np.float32)
+        return work.copy()
+    nd_mode = mode if mode in {"nearest", "reflect", "mirror", "wrap", "constant"} else "nearest"
+    factors = [max(1, int(s // 2.0)) if s > exact_below else 1 for s in sig]
+    factors = [min(f, max(1, n // 4)) for f, n in zip(factors, arr.shape)]
+    if all(f == 1 for f in factors):
+        return _scipy_ndimage.gaussian_filter(work, sigma=sig, mode=nd_mode, cval=cval).astype(np.float32, copy=False)
+    # Block average (pad to a multiple of the factor).
+    pads = [((-n) % f) for n, f in zip(arr.shape, factors)]
+    if any(pads):
+        pad_mode = {"nearest": "edge", "reflect": "symmetric", "mirror": "reflect", "wrap": "wrap"}.get(nd_mode, "constant")
+        kw = {"constant_values": cval} if pad_mode == "constant" else {}
+        work = np.pad(work, [(0, p) for p in pads], mode=pad_mode, **kw)
+    shp: List[int] = []
+    for n, f in zip(work.shape, factors):
+        shp.extend([n // f, f])
+    coarse = work.reshape(shp).mean(axis=tuple(range(1, 2 * arr.ndim, 2)), dtype=np.float32)
+    sig_c = []
+    for s, f in zip(sig, factors):
+        if f == 1:
+            sig_c.append(s)
+        else:
+            sig_c.append(math.sqrt(max(s * s - 0.25 * f * f, 0.25)) / f)
+    coarse = _scipy_ndimage.gaussian_filter(coarse, sigma=sig_c, mode=nd_mode, cval=cval).astype(np.float32, copy=False)
+    # Separable linear interpolation back to the fine grid.
+    out = coarse
+    for ax, (n, f) in enumerate(zip(arr.shape, factors)):
+        if f == 1:
+            continue
+        nc = out.shape[ax]
+        c = (np.arange(n, dtype=np.float32) - np.float32((f - 1) * 0.5)) / np.float32(f)
+        i0 = np.floor(c).astype(np.int64)
+        w = (c - i0).astype(np.float32)
+        if nd_mode == "wrap":
+            i1 = (i0 + 1) % nc
+            i0 = i0 % nc
+        else:
+            i1 = np.clip(i0 + 1, 0, nc - 1)
+            i0 = np.clip(i0, 0, nc - 1)
+        shape_w = [1] * out.ndim
+        shape_w[ax] = n
+        w = w.reshape(shape_w)
+        out = np.take(out, i0, axis=ax) * (np.float32(1.0) - w) + np.take(out, i1, axis=ax) * w
+    return out.astype(np.float32, copy=False)
+
+
+def _ldk_freeze(arr: Any) -> Any:
+    """Mark an array read-only. Layer arrays are shared with snapshots (copy-on-write)."""
+    if isinstance(arr, np.ndarray):
+        try:
+            arr.setflags(write=False)
+        except Exception:
+            pass
+    return arr
+
+
+def _ldk_disc_max(h: np.ndarray, radius_px: float) -> np.ndarray:
+    """Flat grayscale dilation of a 2D map with a disc of the given radius (pixels).
+
+    Small discs use an exact footprint. Larger discs use the union of inscribed rectangles; each
+    rectangle is two van Herk max filters, so cost does not grow with the radius.
+    """
+    r = float(radius_px)
+    if r < 0.5 or _scipy_ndimage is None:
+        return h
+    if r <= 4.0:
+        ir = int(math.floor(r))
+        yy, xx = np.mgrid[-ir : ir + 1, -ir : ir + 1]
+        fp = (xx * xx + yy * yy) <= r * r + 1e-6
+        return _scipy_ndimage.maximum_filter(h, footprint=fp, mode="nearest")
+    out = None
+    for deg in (8.0, 24.0, 38.0, 52.0, 66.0, 82.0):
+        th = math.radians(deg)
+        a = int(math.floor(r * math.cos(th)))
+        b = int(math.floor(r * math.sin(th)))
+        t = _scipy_ndimage.maximum_filter1d(h, size=2 * a + 1, axis=0, mode="nearest")
+        t = _scipy_ndimage.maximum_filter1d(t, size=2 * b + 1, axis=1, mode="nearest")
+        out = t if out is None else np.maximum(out, t)
+    return out
+
+
+def _ldk_ball_dilate(h_nm: np.ndarray, radius_nm: float, dx_nm: float, levels: int = 8) -> np.ndarray:
+    """Dilation of a height field by a ball of radius r: max_q h(q) + sqrt(r^2 - |p-q|^2).
+
+    This is the exact conformal-film surface for single-valued topography. The ball is sliced into
+    flat discs; each slice is a disc max filter plus a height offset.
+    """
+    r = float(radius_nm)
+    if r <= 0.0:
+        return h_nm
+    r_px = r / max(dx_nm, 1e-9)
+    if r_px < 0.75:
+        return (h_nm + np.float32(r)).astype(np.float32, copy=False)
+    k = int(np.clip(math.ceil(r_px), 2, max(2, int(levels))))
+    out = (h_nm + np.float32(r)).astype(np.float32, copy=False)
+    for j in range(1, k + 1):
+        rho = r * j / k
+        off = math.sqrt(max(r * r - rho * rho, 0.0))
+        cand = _ldk_disc_max(h_nm, rho / dx_nm)
+        np.maximum(out, cand + np.float32(off), out=out)
+    return out
+
+
+def _ldk_edt(mask: np.ndarray, dx_nm: float) -> np.ndarray:
+    """Euclidean distance (nm) from each True pixel to the nearest False pixel (0 on False)."""
+    m = np.asarray(mask, dtype=bool)
+    if not np.any(m):
+        return np.zeros(m.shape, dtype=np.float32)
+    if not np.any(~m):
+        return np.full(m.shape, np.float32(1e9), dtype=np.float32)
+    if _scipy_ndimage is not None:
+        return (_scipy_ndimage.distance_transform_edt(m) * float(dx_nm)).astype(np.float32)
+    # Fallback: city-block distance by repeated erosion (slow; only without SciPy).
+    out = np.zeros(m.shape, dtype=np.float32)
+    cur = m.copy()
+    k = 0
+    while np.any(cur) and k < 4096:
+        k += 1
+        out[cur] = k
+        nb = cur.copy()
+        nb[1:, :] &= cur[:-1, :]
+        nb[:-1, :] &= cur[1:, :]
+        nb[:, 1:] &= cur[:, :-1]
+        nb[:, :-1] &= cur[:, 1:]
+        cur = nb
+    return out * np.float32(dx_nm)
+
+
+def _ldk_resample_2d(arr: np.ndarray, shape: Tuple[int, int], order: int = 1) -> np.ndarray:
+    a = np.asarray(arr, dtype=np.float32)
+    if a.shape == tuple(shape):
+        return a
+    if _scipy_ndimage is not None:
+        zf = (shape[0] / a.shape[0], shape[1] / a.shape[1])
+        out = _scipy_ndimage.zoom(a, zf, order=order, mode="nearest", grid_mode=True)
+        return out[: shape[0], : shape[1]].astype(np.float32, copy=False)
+    xi = np.clip((np.arange(shape[0]) + 0.5) * a.shape[0] / shape[0] - 0.5, 0, a.shape[0] - 1).round().astype(int)
+    yi = np.clip((np.arange(shape[1]) + 0.5) * a.shape[1] / shape[1] - 0.5, 0, a.shape[1] - 1).round().astype(int)
+    return a[np.ix_(xi, yi)]
+
+
+class _LdkLayer:
+    """One deposited layer: a material and its per-column thickness (nm)."""
+
+    __slots__ = ("mat", "thk", "tag", "dopants")
+
+    def __init__(self, mat: int, thk: Any, tag: str = "", dopants: Optional[Dict[str, float]] = None) -> None:
+        self.mat = int(mat)  # 0 = buried void
+        self.thk = thk if not isinstance(thk, np.ndarray) else _ldk_freeze(thk.astype(np.float32, copy=False))
+        self.tag = str(tag or "")
+        self.dopants = dict(dopants or {})  # in-situ doping, uniform in the layer: {element: cm^-3}
+
+    def copy(self) -> "_LdkLayer":
+        return _LdkLayer(self.mat, self.thk, self.tag, self.dopants)
+
+
+class _LdkDopant:
+    """Dopant inventory from one implant or doped film, stored per column class.
+
+    concentration(x, y, z) = profiles[cls[x, y], z / dz - z0]   for z <= valid_top[x, y]
+    blurred laterally by sigma_lat_nm (lateral straggle + lateral diffusion), applied when the
+    field is materialized. Linear diffusion splits into vertical and lateral parts, so this is
+    exact for laterally uniform media and a 1.5D approximation near material edges.
+    """
+
+    __slots__ = ("species", "element", "cls", "profiles", "valid_top", "sigma_lat_nm", "damage", "active_cap", "active_frac", "z0")
+
+    def __init__(self, species: str, element: str, cls: np.ndarray, profiles: np.ndarray, valid_top: np.ndarray, z0: int = 0) -> None:
+        self.z0 = int(z0)  # first doping z-bin covered by `profiles`
+        self.species = str(species)
+        self.element = str(element)
+        self.cls = _ldk_freeze(cls)
+        self.profiles = _ldk_freeze(profiles.astype(np.float32, copy=False))
+        self.valid_top = _ldk_freeze(valid_top.astype(np.float32, copy=False))
+        self.sigma_lat_nm = 0.0
+        self.damage = 0.0  # transient-enhanced-diffusion strength (dimensionless, decays during anneal)
+        self.active_cap = 0.0  # >0 after an anneal: active = min(total, cap) in semiconductors
+        self.active_frac = 0.0  # as-implanted activation fraction
+
+    def copy(self) -> "_LdkDopant":
+        d = _LdkDopant(self.species, self.element, self.cls, self.profiles, self.valid_top, self.z0)
+        d.sigma_lat_nm = self.sigma_lat_nm
+        d.damage = self.damage
+        d.active_cap = self.active_cap
+        d.active_frac = self.active_frac
+        return d
+
+
+class LayeredDomainKernel:
+    """Column-interval process kernel for very large domains (memory independent of nz)."""
+
+    def __init__(self, material_db: "MaterialDatabase", grid_shape: Tuple[int, int, int], voxel_size_nm: float, log: Optional[Callable[[str], None]] = None) -> None:
+        self.material_db = material_db
+        self.nx, self.ny, self.nz = (max(1, int(v)) for v in grid_shape)
+        self.dx = float(voxel_size_nm)
+        self.z_max_nm = float(self.nz) * self.dx
+        # Doping z-grid: voxel pitch, capped so one profile stays small.
+        self.nzd = int(min(self.nz, 8192))
+        self.dzd = self.z_max_nm / float(self.nzd)
+        self._log_fn = log
+        self.layers: List[_LdkLayer] = []
+        self.dopants: List[_LdkDopant] = []
+        self.resist_mat = 0
+        self.resist_kind = "positive"
+        self.resist_params: Dict[str, float] = {}
+        self.latent_dose: Optional[np.ndarray] = None  # (nx, ny) mJ/cm^2 at the resist top
+        self.latent_peb: Optional[np.ndarray] = None  # latent dose after lateral PEB acid diffusion
+        self.peb: Optional[Dict[str, float]] = None  # PEB reaction/diffusion record for the depth tables
+        self.revision = 0
+        self._cache: Dict[str, Any] = {}
+
+    # -- basic state -------------------------------------------------------------------------
+    def _log(self, msg: str) -> None:
+        if self._log_fn is not None:
+            try:
+                self._log_fn(msg)
+            except Exception:
+                pass
+
+    def _touch(self) -> None:
+        self.revision += 1
+        self._cache.clear()
+
+    def thk(self, i: int) -> np.ndarray:
+        t = self.layers[i].thk
+        if isinstance(t, np.ndarray):
+            return t
+        return np.full((self.nx, self.ny), np.float32(t), dtype=np.float32)
+
+    def _set_thk(self, i: int, arr: Any) -> None:
+        """Replace a layer thickness (never edits arrays in place, so snapshots stay valid)."""
+        if isinstance(arr, np.ndarray):
+            a = np.clip(arr.astype(np.float32, copy=False), 0.0, None)
+            a[a < np.float32(1e-4)] = 0.0
+            mn = float(a.min()) if a.size else 0.0
+            if a.size and float(a.max()) - mn <= 1e-4:
+                self.layers[i].thk = float(mn)
+            else:
+                self.layers[i].thk = _ldk_freeze(a)
+        else:
+            self.layers[i].thk = max(0.0, float(arr))
+
+    def _compact(self) -> None:
+        keep = []
+        for L in self.layers:
+            t = L.thk
+            if isinstance(t, np.ndarray):
+                if float(t.max()) > 1e-4:
+                    keep.append(L)
+            elif float(t) > 1e-4:
+                keep.append(L)
+        self.layers = keep
+
+    def reset(self, stack: Sequence[Tuple[int, float]]) -> None:
+        self.layers = [_LdkLayer(int(m), float(max(t, 0.0)), tag="substrate") for m, t in stack if float(t) > 0.0]
+        self.dopants = []
+        self.latent_dose = None
+        self.latent_peb = None
+        self.peb = None
+        self.resist_params = {}
+        self._clip_to_domain()
+        self._touch()
+
+    def snapshot(self) -> Dict[str, Any]:
+        """Plain dict/array snapshot (picklable without kernel classes; arrays are shared, read-only)."""
+        return {
+            "shape": (self.nx, self.ny, self.nz),
+            "dx": self.dx,
+            "layers": [{"mat": L.mat, "thk": L.thk, "tag": L.tag, "dopants": dict(L.dopants)} for L in self.layers],
+            "dopants": [
+                {
+                    "species": d.species, "element": d.element, "cls": d.cls, "profiles": d.profiles,
+                    "valid_top": d.valid_top, "z0": d.z0, "sigma_lat_nm": d.sigma_lat_nm, "damage": d.damage,
+                    "active_cap": d.active_cap, "active_frac": d.active_frac,
+                }
+                for d in self.dopants
+            ],
+            "resist_mat": self.resist_mat,
+            "resist_kind": self.resist_kind,
+            "resist_params": dict(self.resist_params),
+            "latent_dose": self.latent_dose,
+            "latent_peb": self.latent_peb,
+            "peb": dict(self.peb) if self.peb else None,
+            "revision": self.revision,
+        }
+
+    def restore(self, snap: Dict[str, Any]) -> None:
+        self.layers = [_LdkLayer(int(L["mat"]), L["thk"], str(L.get("tag", "")), L.get("dopants") or {}) for L in snap.get("layers", [])]
+        self.dopants = []
+        for d in snap.get("dopants", []):
+            c = _LdkDopant(str(d["species"]), str(d.get("element", "")), np.asarray(d["cls"]), np.asarray(d["profiles"]), np.asarray(d["valid_top"]), int(d.get("z0", 0)))
+            c.sigma_lat_nm = float(d.get("sigma_lat_nm", 0.0))
+            c.damage = float(d.get("damage", 0.0))
+            c.active_cap = float(d.get("active_cap", 0.0))
+            c.active_frac = float(d.get("active_frac", 0.0))
+            self.dopants.append(c)
+        self.resist_mat = int(snap.get("resist_mat", 0) or 0)
+        self.resist_kind = str(snap.get("resist_kind", "positive") or "positive")
+        self.resist_params = dict(snap.get("resist_params", {}) or {})
+        ld = snap.get("latent_dose")
+        self.latent_dose = None if ld is None else _ldk_freeze(np.asarray(ld, dtype=np.float32))
+        lp = snap.get("latent_peb")
+        self.latent_peb = None if lp is None else _ldk_freeze(np.asarray(lp, dtype=np.float32))
+        self.peb = dict(snap["peb"]) if snap.get("peb") else None
+        self._touch()
+        self.revision = max(self.revision, int(snap.get("revision", 0) or 0) + 1)
+
+    def memory_bytes(self) -> int:
+        total = 0
+        for L in self.layers:
+            if isinstance(L.thk, np.ndarray):
+                total += int(L.thk.nbytes)
+        for d in self.dopants:
+            total += int(d.cls.nbytes + d.profiles.nbytes + d.valid_top.nbytes)
+        if isinstance(self.latent_dose, np.ndarray):
+            total += int(self.latent_dose.nbytes)
+        if isinstance(self.latent_peb, np.ndarray) and self.latent_peb is not self.latent_dose:
+            total += int(self.latent_peb.nbytes)
+        return total
+
+    # -- geometry queries --------------------------------------------------------------------
+    def _clip_to_domain(self) -> None:
+        """Keep the stack inside the declared domain height (trim from the top)."""
+        acc = np.zeros((self.nx, self.ny), dtype=np.float32)
+        zmax = np.float32(self.z_max_nm)
+        for i in range(len(self.layers)):
+            t = self.layers[i].thk
+            if isinstance(t, np.ndarray):
+                if float(t.max()) <= 0.0:
+                    continue
+                room = np.clip(zmax - acc, 0.0, None)
+                if float((t - room).max()) > 1e-4:
+                    self._set_thk(i, np.minimum(t, room))
+                acc = acc + self.thk(i)
+            else:
+                room = np.clip(zmax - acc, 0.0, None)
+                if float(t) > float(room.min()) + 1e-4:
+                    self._set_thk(i, np.minimum(np.float32(t), room))
+                    acc = acc + self.thk(i)
+                else:
+                    acc = acc + np.float32(t)
+        self._compact()
+
+    def surface(self) -> np.ndarray:
+        """Top surface height (nm) of the highest solid layer in each column."""
+        s = self._cache.get("surface")
+        if s is not None:
+            return s
+        acc = np.zeros((self.nx, self.ny), dtype=np.float32)
+        top = np.zeros((self.nx, self.ny), dtype=np.float32)
+        for L in self.layers:
+            t = L.thk
+            acc = acc + (t if isinstance(t, np.ndarray) else np.float32(t))
+            if L.mat != 0:
+                if isinstance(t, np.ndarray):
+                    top = np.where(t > 0.0, acc, top)
+                elif float(t) > 0.0:
+                    top = acc.copy()
+        self._cache["surface"] = _ldk_freeze(top)
+        return top
+
+    def top_layer_index(self) -> np.ndarray:
+        """Index of the top solid layer per column (-1 for empty columns)."""
+        s = self._cache.get("top_idx")
+        if s is not None:
+            return s
+        idx = np.full((self.nx, self.ny), -1, dtype=np.int32)
+        for i, L in enumerate(self.layers):
+            if L.mat == 0:
+                continue
+            t = L.thk
+            if isinstance(t, np.ndarray):
+                idx = np.where(t > 0.0, np.int32(i), idx)
+            elif float(t) > 0.0:
+                idx.fill(i)
+        self._cache["top_idx"] = _ldk_freeze(idx)
+        return idx
+
+    def layer_mats(self) -> np.ndarray:
+        return np.array([L.mat for L in self.layers] + [0], dtype=np.int32)
+
+    def top_material(self) -> np.ndarray:
+        idx = self.top_layer_index()
+        lut = self.layer_mats()
+        return lut[np.where(idx >= 0, idx, len(self.layers))]
+
+    def open_mask(self) -> np.ndarray:
+        """Columns whose top material is not resist (same meaning as ProcessModel.open_mask)."""
+        if self.resist_mat <= 0:
+            return np.ones((self.nx, self.ny), dtype=bool)
+        return self.top_material() != int(self.resist_mat)
+
+    def thickness_of(self, mat_id: int) -> np.ndarray:
+        out = np.zeros((self.nx, self.ny), dtype=np.float32)
+        for i, L in enumerate(self.layers):
+            if L.mat == int(mat_id):
+                out = out + self.thk(i)
+        return out
+
+    def column_stack(self, x: int, y: int) -> List[Dict[str, Any]]:
+        """Exact layer stack of one column, bottom to top (merges adjacent equal materials)."""
+        x = int(np.clip(x, 0, self.nx - 1))
+        y = int(np.clip(y, 0, self.ny - 1))
+        out: List[Dict[str, Any]] = []
+        z = 0.0
+        for L in self.layers:
+            t = float(L.thk[x, y]) if isinstance(L.thk, np.ndarray) else float(L.thk)
+            if t <= 1e-4:
+                continue
+            if out and out[-1]["material_id"] == L.mat:
+                out[-1]["top_nm"] = z + t
+                out[-1]["thickness_nm"] += t
+            else:
+                name = "Void" if L.mat == 0 else self.material_db.material(L.mat).name
+                out.append({"material_id": int(L.mat), "material": name, "bottom_nm": z, "top_nm": z + t, "thickness_nm": t})
+            z += t
+        while out and out[-1]["material_id"] == 0:
+            out.pop()
+        return out
+
+    # -- column classes ------------------------------------------------------------------------
+    def column_classes(self, extra: Sequence[np.ndarray] = (), quantum_nm: Optional[float] = None) -> Tuple[np.ndarray, np.ndarray]:
+        """Group columns with identical stacks (thicknesses quantized to the doping z-pitch).
+
+        Returns (class_map int32 (nx, ny), representative flat column index per class). Vertical
+        physics then runs once per class, so its cost scales with the number of distinct columns.
+        """
+        q = float(quantum_nm or self.dzd)
+        h = np.full(self.nx * self.ny, np.uint64(1469598103934665603), dtype=np.uint64)
+        prime = np.uint64(1099511628211)
+        with np.errstate(over="ignore"):
+            for i, L in enumerate(self.layers):
+                t = L.thk
+                if isinstance(t, np.ndarray):
+                    v = np.rint(t.reshape(-1) / q).astype(np.int64).astype(np.uint64)
+                else:
+                    v = np.uint64(int(round(float(t) / q)))
+                h = (h ^ (v + np.uint64(0x9E3779B97F4A7C15 & 0xFFFFFFFF) * np.uint64(i + 1))) * prime
+            for j, e in enumerate(extra):
+                v = np.asarray(e).reshape(-1).astype(np.int64).astype(np.uint64)
+                h = (h ^ (v + np.uint64(7919 * (j + 3)))) * prime
+        _, rep, inv = np.unique(h, return_index=True, return_inverse=True)
+        return inv.reshape(self.nx, self.ny).astype(np.int32), rep.astype(np.int64)
+
+    def class_material_z(self, rep_flat: np.ndarray) -> np.ndarray:
+        """Material id at each doping z-bin for the representative columns: (ncls, nzd) int32."""
+        ncls = int(rep_flat.size)
+        zc = (np.arange(self.nzd, dtype=np.float32) + np.float32(0.5)) * np.float32(self.dzd)
+        idx = np.zeros((ncls, self.nzd), dtype=np.int32)
+        acc = np.zeros(ncls, dtype=np.float32)
+        for i, L in enumerate(self.layers):
+            t = L.thk
+            tv = t.reshape(-1)[rep_flat] if isinstance(t, np.ndarray) else np.full(ncls, np.float32(t))
+            acc = acc + tv
+            idx += (acc[:, None] <= zc[None, :]).astype(np.int32)
+        lut = self.layer_mats()
+        return lut[np.clip(idx, 0, len(self.layers))]
+
+    # -- shared top-down removal --------------------------------------------------------------
+    def _remove_top_down(
+        self,
+        budget: np.ndarray,
+        rate_lut: np.ndarray,
+        *,
+        depth_limit: Optional[np.ndarray] = None,
+        columns: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, Set[int]]:
+        """Remove material from the top of each column in time order.
+
+        budget: time-like budget per column (nm of a rate-1 material). rate_lut[mat] is the relative
+        removal rate; 0 stops the column. Buried voids reached from above open up at no cost.
+        depth_limit caps the removed thickness per column. Returns (removed_nm, touched materials).
+        """
+        nx, ny = self.nx, self.ny
+        bud = np.clip(budget.astype(np.float32, copy=True), 0.0, None)
+        reached = np.ones((nx, ny), dtype=bool) if columns is None else columns.astype(bool, copy=True)
+        removed = np.zeros((nx, ny), dtype=np.float32)
+        lim = None if depth_limit is None else np.clip(depth_limit.astype(np.float32, copy=False), 0.0, None)
+        touched: Set[int] = set()
+        top_idx = self.top_layer_index()
+        for i in range(len(self.layers) - 1, -1, -1):
+            if not np.any(reached):
+                break
+            L = self.layers[i]
+            t = self.thk(i)
+            present = t > 0.0
+            # Layers above the top solid layer in a column are empty there; skip without stopping.
+            below_top = top_idx >= i
+            act = reached & present & below_top
+            if not np.any(act):
+                continue
+            if L.mat == 0:
+                self._set_thk(i, np.where(act, np.float32(0.0), t))
+                continue
+            r = float(rate_lut[L.mat]) if 0 <= L.mat < rate_lut.size else 0.0
+            if r <= 0.0:
+                reached &= ~act
+                continue
+            dmax = bud * np.float32(r)
+            if lim is not None:
+                dmax = np.minimum(dmax, np.clip(lim - removed, 0.0, None))
+            d = np.where(act, np.minimum(t, dmax), np.float32(0.0)).astype(np.float32, copy=False)
+            if float(d.max()) <= 0.0:
+                reached &= ~act
+                continue
+            touched.add(int(L.mat))
+            t_new = t - d
+            self._set_thk(i, t_new)
+            bud = bud - d / np.float32(r)
+            removed = removed + d
+            done = act & (t_new > np.float32(1e-4))
+            reached &= ~done
+            reached &= bud > np.float32(1e-6)
+        self._compact()
+        self._touch()
+        return removed, touched
+
+
+    # -- lithography --------------------------------------------------------------------------
+    # The resist chemistry follows the dense kernel (Dill exposure with bleaching and standing
+    # waves, PEB quench/deprotection with acid diffusion, Mack development). Depth profiles depend
+    # only on the surface dose of a column, so they are tabulated over dose and the per-column
+    # cost is a table lookup: O(nx*ny) independent of resist thickness and nz.
+    def spin_resist(self, thickness_nm: float, sigma_nm: float, resist_type: str, mat_id: int, params: Optional[Dict[str, float]] = None) -> float:
+        """Spin-on film with mass-conserving planarization over sigma_nm. Returns mean thickness."""
+        t = float(max(thickness_nm, 0.0))
+        if t <= 0.0:
+            return 0.0
+        h = self.surface()
+        target = h + np.float32(t)
+        sig_px = float(np.clip(float(sigma_nm) / self.dx, 0.0, 4096.0))
+        if sig_px > 1e-3:
+            lev = _fast_gaussian_filter(target, sig_px, mode="wrap")
+            lev = lev + np.float32(float(target.mean()) - float(lev.mean()))
+        else:
+            lev = target
+        thk = np.maximum(lev, h) - h
+        self.layers.append(_LdkLayer(int(mat_id), thk.astype(np.float32), tag="resist"))
+        self.resist_mat = int(mat_id)
+        self.resist_kind = "negative" if str(resist_type).lower().startswith("neg") else "positive"
+        self.resist_params = dict(params or {})
+        self.latent_dose = None
+        self.latent_peb = None
+        self.peb = None
+        self._clip_to_domain()
+        self._touch()
+        return float(thk.mean())
+
+    def expose(self, energy_map: np.ndarray, params: Optional[Dict[str, float]] = None) -> None:
+        """Accumulate the surface dose map (mJ/cm^2); depth effects are evaluated at develop time."""
+        e = np.clip(np.asarray(energy_map, dtype=np.float32), 0.0, None)
+        if e.shape != (self.nx, self.ny):
+            e = _ldk_resample_2d(e, (self.nx, self.ny))
+        if self.latent_dose is not None:
+            e = e + self.latent_dose  # double exposure accumulates dose
+        self.latent_dose = _ldk_freeze(e.astype(np.float32, copy=False))
+        self.latent_peb = None
+        self.peb = None
+        if params:
+            self.resist_params.update({k: float(v) for k, v in params.items()})
+        self._touch()
+
+    def post_exposure_bake(self, sigma_nm: float, time_s: float, quench_rate: float, deprotect_rate: float) -> None:
+        """Record PEB: lateral acid diffusion blurs the latent image; reactions/vertical diffusion go in the LUT."""
+        if self.latent_dose is None or time_s <= 0.0:
+            return
+        sig_px = float(max(sigma_nm, 0.0)) / self.dx
+        src = self.latent_dose
+        self.latent_peb = _ldk_freeze(_fast_gaussian_filter(src, sig_px, mode="nearest")) if sig_px >= 0.25 else src
+        self.peb = {"sigma_nm": float(max(sigma_nm, 0.0)), "time_s": float(time_s), "q": float(max(quench_rate, 0.0)), "d": float(max(deprotect_rate, 0.0))}
+        self._touch()
+
+    def _resist_depth_tables(self, e_axis: np.ndarray, z: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """PAC and acid depth profiles (len(e_axis), len(z)) for surface doses e_axis."""
+        p = self.resist_params
+        A, B, C = float(p.get("dill_A", 1.65)), float(p.get("dill_B", 0.12)), float(p.get("dill_C", 0.018))
+        opt = float(p.get("opt_abs_um", 0.0) or 0.0) * 10.0
+        n_r = float(p.get("n_resist", 1.7) or 1.7)
+        wl_um = max(float(p.get("wavelength_nm", 193.0) or 193.0), 1e-3) * 1e-3
+        r = abs((n_r - 1.0) / max(n_r + 1.0, 1e-6))
+        sw = float(np.clip(0.60 * r, 0.0, 0.35))
+        dz_um = float(z[1] - z[0]) * 1e-3 if z.size > 1 else self.dx * 1e-3
+        standing = np.clip(1.0 + sw * np.cos(4.0 * math.pi * n_r / wl_um * (z * 1e-3)), 0.05, 2.0)
+        e0 = e_axis.astype(np.float64)[:, None]
+        pac = np.ones((e_axis.size, z.size), dtype=np.float64)
+        for _ in range(5):
+            absn = A * pac + B + opt
+            atten = np.exp(-(np.cumsum(absn, axis=1) - 0.5 * absn) * dz_um)
+            pac_next = np.clip(np.exp(-C * e0 * atten * standing[None, :]), 0.0, 1.0)
+            done = float(np.abs(pac_next - pac).max()) <= 2e-4
+            pac = pac_next
+            if done:
+                break
+        ay = float(p.get("acid_yield", 0.9))
+        consumed = 1.0 - pac
+        acid = ay * consumed
+        base = np.clip(float(p.get("base_level", 0.04)) - ay * consumed * 0.05, 0.0, None)
+        if self.peb is not None:
+            q, d, t = self.peb["q"], self.peb["d"], self.peb["time_s"]
+            polymer = np.ones_like(acid) if self.resist_kind == "positive" else np.zeros_like(acid)
+            if q > 0.0 or d > 0.0:
+                half = 0.5 * t
+                dt_t = float(np.clip(0.35 / max(q, d, 1e-9), 0.25, 3.0))
+                n_half = int(np.clip(math.ceil(half / max(dt_t, 1e-9)), 3, 18))
+                h_dt = half / n_half
+            else:
+                n_half, h_dt = 0, 0.0
+
+            def react() -> None:
+                nonlocal acid, base, polymer
+                for _ in range(n_half):
+                    rq = q * acid * base
+                    rd = d * acid * polymer
+                    acid = np.clip(acid - h_dt * (rq + rd), 0.0, None)
+                    base = np.clip(base - h_dt * rq, 0.0, None)
+                    polymer = np.clip(polymer + (h_dt * rd if self.resist_kind == "negative" else -h_dt * rd), 0.0, 1.0)
+
+            react()
+            sz = self.peb["sigma_nm"] / max(float(z[1] - z[0]) if z.size > 1 else self.dx, 1e-9)
+            if sz >= 0.25 and _scipy_ndimage is not None:
+                acid = _scipy_ndimage.gaussian_filter1d(acid, sz, axis=1, mode="nearest")
+            react()
+        return pac, acid
+
+    def develop(self, time_s: float, rate_nm_min: float, contrast: float, threshold: float) -> Dict[str, float]:
+        """Mack development of the resist layer (column time-of-removal integral)."""
+        out = {"cleared_frac": 0.0, "mean_rate_nm_min": 0.0}
+        if time_s <= 0.0 or self.resist_mat <= 0 or rate_nm_min <= 0.0:
+            return out
+        rt = self.thickness_of(self.resist_mat)
+        cols = rt > 0.0
+        if not np.any(cols):
+            return out
+        p = self.resist_params
+        rmax = float(p.get("mack_rmax_nm_s", 2.8))
+        rmin = float(p.get("mack_rmin_nm_s", 0.06))
+        cs = float(np.clip(contrast / 2.5, 0.5, 2.0))
+        n_sh = max(float(p.get("mack_n", 4.1)) * cs, 1.05)
+        a_p = ((n_sh + 1.0) / max(n_sh - 1.0, 1e-3)) * ((1.0 - float(p.get("mack_mth", 0.32))) ** n_sh)
+        scale = max(max(rate_nm_min, 0.0) / max(rmax * 60.0, 1e-6), 1e-3)
+        e0_map = self.latent_dose if self.latent_dose is not None else np.zeros((self.nx, self.ny), dtype=np.float32)
+        ep_map = self.latent_peb if self.latent_peb is not None else e0_map
+        t_max = float(rt.max())
+        nzl = int(np.clip(math.ceil(t_max / max(min(self.dx, 2.0), 0.25)), 16, 512))
+        z = (np.arange(nzl, dtype=np.float64) + 0.5) * (t_max / nzl)
+        dz = t_max / nzl
+
+        def axis(m: np.ndarray, n: int) -> np.ndarray:
+            v = m[cols]
+            lo, hi = float(v.min()), float(v.max())
+            return np.linspace(lo, max(hi, lo + 1e-6), n)
+
+        ea = axis(e0_map, 128)
+        pa = axis(ep_map, 96) if self.latent_peb is not None else ea
+        pac, _ = self._resist_depth_tables(ea, z)
+        _, acid = self._resist_depth_tables(pa, z)
+        amax = float(acid.max())
+        an = np.clip(acid / amax, 0.0, 1.0) if amax > 1e-9 else np.zeros_like(acid)
+        inhib = pac if self.resist_kind == "positive" else 1.0 - pac  # negative: exposed areas cross-link
+        ratio = np.clip(1.0 - inhib, 0.0, 1.0) ** n_sh
+        mack = ((a_p + 1.0) * ratio) / (a_p + ratio + 1e-12)
+        base_rate = rmin + (rmax - rmin) * mack
+        if threshold > 1e-6:
+            base_rate = base_rate * np.clip(ea / float(threshold), 0.25, 4.0)[:, None]
+        afac = (1.0 + 0.35 * an) if self.resist_kind == "positive" else np.clip(1.0 - 0.5 * an, 0.1, 1.0)
+        rate = np.clip(base_rate[:, None, :] * afac[None, :, :] * scale, 1e-6, None)  # (n0, np, nz)
+        t_cum = np.cumsum(dz / rate, axis=2)
+
+        # Roughness-aware overclear (as in the dense kernel).
+        top = self.surface() / np.float32(self.dx)
+        gx, gy = np.gradient(top)
+        rough = float(np.hypot(gx, gy)[cols].mean())
+        oc = float(np.clip(0.06 + 0.05 * math.tanh(rough / 1.25), 0.04, 0.14))
+
+        def depth_table(t: float) -> np.ndarray:
+            k = (t_cum <= t).sum(axis=2)
+            kk = np.clip(k, 1, nzl - 1)
+            t_lo = np.take_along_axis(t_cum, (kk - 1)[..., None], axis=2)[..., 0]
+            t_hi = np.take_along_axis(t_cum, kk[..., None], axis=2)[..., 0]
+            frac = np.clip((t - t_lo) / np.maximum(t_hi - t_lo, 1e-12), 0.0, 1.0)
+            d = kk * dz + frac * dz
+            d = np.where(k == 0, np.minimum(t / np.maximum(t_cum[..., 0], 1e-12), 1.0) * dz, d)
+            return np.where(k >= nzl, np.inf, d)
+
+        def lookup(tab: np.ndarray) -> np.ndarray:
+            fi = np.interp(e0_map, ea, np.arange(ea.size, dtype=np.float64))
+            fj = np.interp(ep_map, pa, np.arange(pa.size, dtype=np.float64))
+            i0 = np.clip(np.floor(fi).astype(np.int64), 0, max(ea.size - 2, 0))
+            j0 = np.clip(np.floor(fj).astype(np.int64), 0, max(pa.size - 2, 0))
+            i1 = np.minimum(i0 + 1, ea.size - 1)
+            j1 = np.minimum(j0 + 1, pa.size - 1)
+            wi = (fi - i0).astype(np.float32)
+            wj = (fj - j0).astype(np.float32)
+            tb = np.where(np.isfinite(tab), tab, 1e12).astype(np.float32)
+            return ((1 - wi) * (1 - wj) * tb[i0, j0] + wi * (1 - wj) * tb[i1, j0] + (1 - wi) * wj * tb[i0, j1] + wi * wj * tb[i1, j1]).astype(np.float32)
+
+        depth = lookup(depth_table(float(time_s)))
+        depth = np.where(cols, depth, np.float32(0.0))
+        sig_px = float(np.clip((time_s / 45.0) / max(cs, 0.5), 0.0, 2.0))
+        if sig_px >= 0.35:
+            depth = _fast_gaussian_filter(np.minimum(depth, rt * 2.0 + self.dx), sig_px, mode="nearest")
+        must = cols & (lookup(depth_table(float(time_s) * (1.0 + oc))) >= rt)
+        depth = np.where(must, rt, np.clip(depth, 0.0, rt)).astype(np.float32)
+        lut = np.zeros(max(len(self.material_db.materials()) + 1, self.resist_mat + 1), dtype=np.float32)
+        lut[self.resist_mat] = 1.0
+        self._remove_top_down(np.full((self.nx, self.ny), np.float32(1e12)), lut, depth_limit=depth)
+        for i, L in enumerate(self.layers):
+            if L.mat == self.resist_mat and isinstance(L.thk, np.ndarray):
+                self._set_thk(i, np.where(L.thk < np.float32(0.5), np.float32(0.0), L.thk))
+        self._compact()
+        self._touch()
+        self.clip_dopants_to_surface()
+        cleared = (self.thickness_of(self.resist_mat) <= 0.0) & cols
+        out["cleared_frac"] = float(cleared.mean())
+        out["mean_rate_nm_min"] = float(rate.mean() * 60.0)
+        out["overclear"] = oc
+        return out
+
+    # -- deposition ---------------------------------------------------------------------------
+    def _conformality(self, mat_id: int, method_key: str) -> float:
+        defaults = {"ald": 1.0, "cvd": 0.75, "pvd": 0.3, "electroplate": 0.5, "epitaxy": 0.0, "generic": 0.5}
+        c = defaults.get(method_key, 0.5)
+        try:
+            table = self.material_db.material(int(mat_id)).deposition_conformality or {}
+            for k, v in table.items():
+                if str(k).strip().lower() == method_key:
+                    c = float(v)
+                    break
+        except Exception:
+            pass
+        return float(np.clip(c, 0.0, 1.0))
+
+    def deposit(
+        self,
+        mat_id: int,
+        thickness_nm: float,
+        method_key: str,
+        coverage_mask: Optional[np.ndarray],
+        *,
+        directionality: float = 0.2,
+        gap_fill_bias_nm: float = 0.0,
+        sticking: float = 0.4,
+        dopants: Optional[Dict[str, float]] = None,
+        seed_mask: Optional[np.ndarray] = None,
+    ) -> Dict[str, float]:
+        t = float(max(thickness_nm, 0.0))
+        if t <= 0.0:
+            return {}
+        mk = str(method_key or "generic").strip().lower()
+        h = self.surface()
+        dx = self.dx
+        c = self._conformality(mat_id, mk)
+        if mk in {"cvd", "pvd", "generic"}:
+            c *= float(1.0 - 0.6 * np.clip(directionality, 0.0, 1.0))
+        if mk == "epitaxy":
+            seeds = seed_mask if seed_mask is not None else np.ones((self.nx, self.ny), dtype=bool)
+            if coverage_mask is not None:
+                seeds = seeds & coverage_mask
+            if not np.any(seeds):
+                return {"added_nm_mean": 0.0}
+            # (111) facets at 54.7 deg: thickness tapers to zero at the seed edge.
+            d_in = _ldk_edt(seeds, dx)
+            thk = np.minimum(np.float32(t), d_in * np.float32(math.tan(math.radians(54.7)))).astype(np.float32)
+            thk[~seeds] = 0.0
+        elif mk == "electroplate":
+            # Bottom-up (superfill): recesses fill toward the local rim before the field grows.
+            rim = _ldk_disc_max(h, float(np.clip(8.0 * t / dx, 1.0, 2048.0)))
+            boost = 3.0 + max(float(gap_fill_bias_nm), 0.0) / max(t, 1e-6)
+            h_new = np.maximum(h + np.float32(t), np.minimum(rim, h + np.float32(t * boost)))
+            thk = (h_new - h).astype(np.float32)
+        else:
+            # Step coverage: line-of-sight flux into deep, narrow recesses is reduced.
+            if mk == "ald":
+                k_ar = 0.0
+            elif mk == "pvd":
+                k_ar = 1.5 * (1.0 - float(np.clip(directionality, 0.0, 1.0))) + 0.5
+            else:
+                k_ar = 2.0 * float(np.clip(sticking, 0.0, 1.0)) * (1.0 - c)
+            f_b = 1.0
+            if k_ar > 0.0:
+                rim = _ldk_disc_max(h, float(np.clip(6.0 * t / dx, 2.0, 1024.0)))
+                depth = np.clip(rim - h, 0.0, None)
+                recess = depth > np.float32(max(t, dx))
+                if np.any(recess):
+                    w = 2.0 * _ldk_edt(recess, dx)
+                    ar = np.where(recess, depth / np.maximum(w, np.float32(dx)), np.float32(0.0))
+                    f_b = (1.0 / (1.0 + np.float32(k_ar) * ar)).astype(np.float32)
+            r_conf = c * t
+            h_new = _ldk_ball_dilate(h, r_conf, dx) if r_conf > 0.0 else h
+            h_new = h_new + np.float32((1.0 - c) * t) * f_b
+            if mk != "ald" and float(gap_fill_bias_nm) != 0.0:
+                h_new = h_new + np.float32(gap_fill_bias_nm) * np.clip(np.float32(1.0) - f_b, 0.0, 1.0) if isinstance(f_b, np.ndarray) else h_new
+            thk = np.clip(h_new - h, 0.0, None).astype(np.float32)
+        if coverage_mask is not None:
+            thk = np.where(coverage_mask, thk, np.float32(0.0))
+        if float(thk.max()) <= 0.0:
+            return {"added_nm_mean": 0.0}
+        dop = {str(k): float(v) for k, v in (dopants or {}).items() if float(v) > 0.0}
+        top = self.layers[-1] if self.layers else None
+        if top is not None and top.mat == int(mat_id) and top.dopants == dop and top.tag != "resist":
+            self._set_thk(len(self.layers) - 1, self.thk(len(self.layers) - 1) + thk)
+        else:
+            self.layers.append(_LdkLayer(int(mat_id), thk, tag=mk, dopants=dop))
+            self._set_thk(len(self.layers) - 1, thk)
+        self._clip_to_domain()
+        self._touch()
+        return {"added_nm_mean": float(thk.mean()), "added_nm_max": float(thk.max()), "conformality": float(c)}
+
+
+    # -- etch ---------------------------------------------------------------------------------
+    def etch(
+        self,
+        target_mat: int,
+        rate_nm_s: float,
+        time_s: float,
+        rel_rates: Dict[int, float],
+        *,
+        lateral_ratio: float = 0.0,
+        sidewall_deg: float = 90.0,
+        bias_nm: float = 0.0,
+        steps: int = 1,
+        rate_map_fn: Optional[Callable[["LayeredDomainKernel"], np.ndarray]] = None,
+        resist_loss_nm: float = 0.0,
+    ) -> Dict[str, float]:
+        """Time-ordered top-down etch through the column stack.
+
+        rel_rates maps material id -> rate relative to the target (target itself = 1). Materials not
+        listed stop the etch. rate_map_fn(kernel) returns the per-column target rate (nm/s) for the
+        current topography (ARDE/microloading); it is re-evaluated in each of `steps` micro-steps.
+        lateral_ratio > 0 adds an isotropic front that undercuts masks. resist_loss_nm erodes the
+        resist from the top afterwards (dense-kernel convention for resist selectivity).
+        """
+        if time_s <= 0.0 or (rate_nm_s <= 0.0 and rate_map_fn is None):
+            return {"removed_nm_mean": 0.0}
+        nmat = max(len(self.material_db.materials()) + 1, max([int(target_mat)] + [int(k) for k in rel_rates]) + 1)
+        lut = np.zeros(nmat, dtype=np.float32)
+        lut[int(target_mat)] = 1.0
+        for mid, r in rel_rates.items():
+            if 0 <= int(mid) < nmat and math.isfinite(float(r)) and float(r) > 0.0:
+                lut[int(mid)] = float(r)
+        lut[0] = 0.0
+        n_steps = max(1, int(steps))
+        dt = float(time_s) / n_steps
+        tgt0 = self.thickness_of(target_mat)
+        surf0 = self.surface()
+        layers0 = [L.copy() for L in self.layers]
+        removed = np.zeros((self.nx, self.ny), dtype=np.float32)
+        budget_sum = np.zeros((self.nx, self.ny), dtype=np.float32)
+        touched: Set[int] = set()
+        for _ in range(n_steps):
+            if rate_map_fn is not None:
+                rmap = np.clip(np.asarray(rate_map_fn(self), dtype=np.float32), 0.0, None)
+            else:
+                rmap = np.full((self.nx, self.ny), np.float32(rate_nm_s))
+            budget = rmap * np.float32(dt)
+            budget_sum += budget
+            rem, tch = self._remove_top_down(budget, lut)
+            removed += rem
+            touched |= tch
+        etched = (tgt0 - self.thickness_of(target_mat)) > np.float32(0.25 * self.dx)
+        theta = float(np.clip(sidewall_deg, 45.0, 90.0))
+        need_taper = theta < 89.5 and np.any(etched) and np.any(~etched)
+        need_shrink = bias_nm < 0.0 and np.any(etched)
+        if need_taper or need_shrink:
+            # Replay from the initial stack with a per-column depth limit from the first pass; the
+            # limit never exceeds the first-pass removal, so an unbounded budget reproduces selectivity.
+            limit = removed.copy()
+            if need_shrink:
+                limit = -_ldk_disc_max(-limit, abs(bias_nm) / self.dx)
+            if need_taper:
+                dist = _ldk_edt(etched, self.dx)
+                over = removed - (tgt0 - self.thickness_of(target_mat))  # mask/hardmask loss above target
+                limit = np.minimum(limit, over + (dist + np.float32(0.5 * self.dx)) * np.float32(math.tan(math.radians(theta))))
+            self.layers = layers0
+            self._touch()
+            removed, touched = self._remove_top_down(np.full((self.nx, self.ny), np.float32(1e12)), lut, depth_limit=limit)
+            etched = (tgt0 - self.thickness_of(target_mat)) > np.float32(0.25 * self.dx)
+        lat = float(max(lateral_ratio, 0.0)) * float(budget_sum.mean()) + max(float(bias_nm), 0.0)
+        undercut_mean = 0.0
+        if lat >= 0.5 * self.dx and np.any(etched) and np.any(~etched):
+            depth_exp = np.where(etched, tgt0 - self.thickness_of(target_mat), np.float32(-1e9)).astype(np.float32)
+            u = _ldk_ball_dilate(depth_exp, lat, self.dx) - np.float32(lat)
+            u = np.where(etched, np.float32(0.0), np.clip(u, 0.0, None)).astype(np.float32)
+            etchable = {int(m) for m in range(nmat) if lut[m] > 0.0}
+            undercut_mean = self._undercut(etchable, u)
+        resist_removed = self.erode_resist(float(resist_loss_nm)) if resist_loss_nm > 0.0 else 0.0
+        self._compact()
+        self._touch()
+        self.clip_dopants_to_surface()
+        return {
+            "removed_nm_mean": float(removed.mean()),
+            "removed_nm_max": float(removed.max()),
+            "target_removed_nm_mean": float((tgt0 - self.thickness_of(target_mat)).mean()),
+            "etched_area_frac": float(etched.mean()),
+            "undercut_nm_mean": float(undercut_mean),
+            "resist_loss_nm_mean": resist_removed,
+            "surface_drop_nm_mean": float((surf0 - self.surface()).mean()),
+            "touched": float(len(touched)),
+        }
+
+    def erode_resist(self, loss_nm: float) -> float:
+        """Remove up to loss_nm of resist from the top of every column. Returns the mean removal."""
+        if loss_nm <= 0.0 or self.resist_mat <= 0:
+            return 0.0
+        lut = np.zeros(max(len(self.material_db.materials()) + 1, self.resist_mat + 1), dtype=np.float32)
+        lut[int(self.resist_mat)] = 1.0
+        rr, _ = self._remove_top_down(np.full((self.nx, self.ny), np.float32(loss_nm)), lut)
+        self.clip_dopants_to_surface()
+        return float(rr.mean())
+
+    def _undercut(self, etchable: Set[int], depth: np.ndarray) -> float:
+        """Etch the first etchable layer under a mask from its top, leaving a void below the mask."""
+        if not np.any(depth > 0.0):
+            return 0.0
+        nx, ny = self.nx, self.ny
+        top_idx = self.top_layer_index()
+        found = np.zeros((nx, ny), dtype=bool)
+        covered = np.zeros((nx, ny), dtype=bool)  # a non-etchable (mask) layer lies above
+        plan: List[Tuple[int, np.ndarray]] = []
+        for i in range(len(self.layers) - 1, -1, -1):
+            L = self.layers[i]
+            t = self.thk(i)
+            present = (t > 0.0) & (top_idx >= i) & ~found
+            if L.mat == 0:
+                continue
+            if L.mat in etchable:
+                hit = present & covered & (depth > 0.0)
+                if np.any(hit):
+                    d = np.where(hit, np.minimum(depth, t), np.float32(0.0)).astype(np.float32)
+                    plan.append((i, d))
+                found |= present
+            else:
+                covered |= present
+        total = 0.0
+        for i, d in sorted(plan, key=lambda p: -p[0]):
+            self._set_thk(i, self.thk(i) - d)
+            self.layers.insert(i + 1, _LdkLayer(0, d, tag="void"))
+            self._set_thk(i + 1, d)
+            total += float(d.mean())
+        self._touch()
+        return total
+
+    # -- CMP ----------------------------------------------------------------------------------
+    def cmp(self, target_height_nm: float, pressure_psi: float, time_s: float, preston: float, rel_lut: np.ndarray, chem_lut: np.ndarray) -> Dict[str, float]:
+        """Pad-contact + pattern-density CMP on continuous heights (same model as the dense kernel)."""
+        if time_s <= 0.0:
+            return {}
+        dx = self.dx
+        h0 = self.surface().copy()
+        target = np.float32(max(target_height_nm, 0.0))
+        plan_len = float(np.clip(1400.0 + 15.0 * float(pressure_psi), 400.0, 6500.0))
+        sig_px = float(np.clip(plan_len / max(dx * 2.355, 1e-6), 0.6, 4096.0))
+        pad_thr = float(max(np.clip(plan_len * 0.03, 10.0, 120.0), 3.0 * dx))
+        steps = int(np.clip(math.ceil(float(time_s) / 2.0), 8, 60))
+        dt = float(time_s) / steps
+        asp_ref = max(dx, 1.0)
+        for _ in range(steps):
+            h = self.surface()
+            active = h > target
+            if not np.any(active):
+                break
+            rel_top = rel_lut[np.clip(self.top_material(), 0, rel_lut.size - 1)]
+            removable = active & (rel_top > 0.0)
+            if not np.any(removable):
+                break
+            pad = _fast_gaussian_filter(h, sig_px, mode="nearest")
+            asperity = np.clip(h - pad, 0.0, None) * active
+            dens = _fast_gaussian_filter(active.astype(np.float32), sig_px, mode="nearest")
+            dens_bias = np.float32(1.0) + np.float32(0.35) * (np.float32(1.0) - np.clip(dens, 0.08, 0.98))
+            gap = pad - h
+            contact = np.where(gap > 0.0, np.clip(np.float32(1.0) - gap / np.float32(pad_thr), 0.0, 1.0), np.float32(1.0)) * active
+            cmask = contact > 0.0
+            if not np.any(cmask):
+                break
+            weight = (contact * np.float32(0.25) + np.power(np.clip(asperity / np.float32(asp_ref), 0.0, 10.0), np.float32(1.6))) * dens_bias
+            mean_w = float(weight[cmask].mean())
+            if not math.isfinite(mean_w) or mean_w <= 1e-12:
+                break
+            pmap = np.clip(np.float32(pressure_psi) * weight / np.float32(mean_w), 0.0, np.float32(6.0 * pressure_psi))
+            mean_p = float(pmap[cmask].mean())
+            if mean_p > 1e-9:
+                pmap *= np.float32(pressure_psi / mean_p)
+            chem = chem_lut[np.clip(self.top_material(), 0, chem_lut.size - 1)]
+            budget = np.where(removable & cmask, np.float32(preston) * pmap * chem * np.float32(dt), np.float32(0.0))
+            if float(budget.max()) <= 1e-6:
+                continue
+            self._remove_top_down(budget.astype(np.float32), rel_lut, depth_limit=np.clip(h - target, 0.0, None))
+        self.clip_dopants_to_surface()
+        rem = np.clip(h0 - self.surface(), 0.0, None)
+        return {"removed_nm_mean": float(rem.mean()), "removed_nm_max": float(rem.max()), "final_top_nm_max": float(self.surface().max())}
+
+    # -- oxidation / nitridation --------------------------------------------------------------
+    def surface_reaction(
+        self,
+        target_ids: Set[int],
+        product_id: int,
+        consume_ratio: float,
+        grow_nm_fn: Callable[[np.ndarray], np.ndarray],
+        coverage_mask: Optional[np.ndarray] = None,
+        birds_beak_nm: float = 0.0,
+    ) -> Dict[str, float]:
+        """Grow product film on reachable target layers; grow_nm_fn(x0_nm) -> added thickness (nm)."""
+        nx, ny = self.nx, self.ny
+        top_idx = self.top_layer_index()
+        found = np.zeros((nx, ny), dtype=bool)
+        blocked = np.zeros((nx, ny), dtype=bool)
+        x0 = np.zeros((nx, ny), dtype=np.float32)
+        hits: List[Tuple[int, np.ndarray, np.ndarray]] = []
+        for i in range(len(self.layers) - 1, -1, -1):
+            L = self.layers[i]
+            t = self.thk(i)
+            present = (t > 0.0) & (top_idx >= i) & ~found
+            if not np.any(present):
+                continue
+            if L.mat in target_ids:
+                hits.append((i, present.copy(), blocked & present))
+                found |= present
+            elif L.mat == int(product_id):
+                x0 = x0 + np.where(present & ~blocked, t, np.float32(0.0))
+            elif L.mat != 0:
+                blocked |= present
+        if not hits:
+            return {"grown_nm_mean": 0.0}
+        open_cols = found & ~blocked
+        if coverage_mask is not None:
+            open_cols &= coverage_mask
+        dx_add = np.where(open_cols, grow_nm_fn(x0), np.float32(0.0)).astype(np.float32)
+        if birds_beak_nm > 0.5 * self.dx and np.any(open_cols):
+            d = _ldk_edt(~open_cols, self.dx)
+            ref = float(dx_add[open_cols].mean())
+            bb = np.float32(ref) * np.exp(-d / np.float32(birds_beak_nm)).astype(np.float32)
+            dx_add = np.where(open_cols, dx_add, np.where(found, bb, np.float32(0.0))).astype(np.float32)
+        total = 0.0
+        for i, cols, _masked in sorted(hits, key=lambda p: -p[0]):
+            g = np.where(cols, dx_add, np.float32(0.0)).astype(np.float32)
+            if float(g.max()) <= 0.0:
+                continue
+            t = self.thk(i)
+            cons = np.minimum(g * np.float32(consume_ratio), t)
+            self._set_thk(i, t - cons)
+            if i + 1 < len(self.layers) and self.layers[i + 1].mat == int(product_id):
+                self._set_thk(i + 1, self.thk(i + 1) + g)
+            else:
+                self.layers.insert(i + 1, _LdkLayer(int(product_id), g, tag="reaction"))
+                self._set_thk(i + 1, g)
+            total += float(g.mean())
+        self._compact()
+        self._clip_to_domain()
+        self._touch()
+        return {"grown_nm_mean": float(total), "grown_nm_max": float(dx_add.max())}
+
+    # -- dopants ------------------------------------------------------------------------------
+    def clip_dopants_to_surface(self) -> None:
+        """Material removed from above a dopant profile takes its dopant with it."""
+        if not self.dopants:
+            return
+        s = self.surface()
+        for d in self.dopants:
+            if float((d.valid_top - s).max()) > 1e-4:
+                d.valid_top = _ldk_freeze(np.minimum(d.valid_top, s))
+
+    def class_layer_z(self, rep_flat: np.ndarray) -> np.ndarray:
+        """Layer index at each doping z-bin for representative columns (len(layers) = above stack)."""
+        ncls = int(rep_flat.size)
+        zc = (np.arange(self.nzd, dtype=np.float32) + np.float32(0.5)) * np.float32(self.dzd)
+        idx = np.zeros((ncls, self.nzd), dtype=np.int32)
+        acc = np.zeros(ncls, dtype=np.float32)
+        for L in self.layers:
+            t = L.thk
+            tv = t.reshape(-1)[rep_flat] if isinstance(t, np.ndarray) else np.full(ncls, np.float32(t))
+            acc = acc + tv
+            idx += (acc[:, None] <= zc[None, :]).astype(np.int32)
+        return idx
+
+    def _window(self, prof: np.ndarray, pad_bins: int = 2) -> Tuple[int, int]:
+        nzb = np.flatnonzero(prof.max(axis=0) > 0.0) if prof.size else np.array([], dtype=np.int64)
+        if nzb.size == 0:
+            return 0, 0
+        return max(0, int(nzb[0]) - pad_bins), min(prof.shape[1], int(nzb[-1]) + 1 + pad_bins)
+
+    def _add_component(self, species: str, element: str, cls: np.ndarray, prof: np.ndarray, valid_top: np.ndarray) -> Optional[_LdkDopant]:
+        z0, z1 = self._window(prof)
+        if z1 <= z0:
+            return None
+        comp = _LdkDopant(species, element, cls, np.ascontiguousarray(prof[:, z0:z1]), valid_top, z0)
+        self.dopants.append(comp)
+        return comp
+
+    def implant(
+        self,
+        species_sym: str,
+        element: str,
+        dose_cm2: float,
+        energy_kev: float,
+        tilt_deg: float,
+        *,
+        mass_amu: float,
+        stopping_pref: float,
+        inv_range_scale_lut: np.ndarray,
+        semi_lut: np.ndarray,
+        plasma: bool = False,
+        activation_fraction: float = 0.0,
+        damage_alpha: float = 0.3,
+    ) -> Dict[str, float]:
+        """Gaussian + channeling-tail implant evaluated in Si-equivalent depth through the real stack.
+
+        Uses the dense kernel's Rp/dRp scaling. Masks (resist, hard masks) stop ions physically, so
+        the lateral pattern comes from the stack itself; lateral straggle is kept as sigma_lat_nm.
+        """
+        if dose_cm2 <= 0.0:
+            return {}
+        cls, rep = self.column_classes()
+        mz = self.class_material_z(rep)
+        inv = inv_range_scale_lut[np.clip(mz, 0, inv_range_scale_lut.size - 1)].astype(np.float32)
+        inv[mz == 0] = 0.0
+        dz = np.float32(self.dzd)
+        rev = np.cumsum(inv[:, ::-1], axis=1)[:, ::-1] * dz
+        u = rev - np.float32(0.5) * inv * dz  # Si-equivalent depth below the top surface (bin centre)
+        e_eff = float(max(energy_kev, 0.5))
+        mass_factor = math.sqrt(10.81 / max(mass_amu, 1e-6))
+        pref_scale = 1.0 / max(0.85 + 0.35 * stopping_pref, 0.25)
+        cos_t = 1.0 if plasma else max(math.cos(math.radians(tilt_deg)), 0.15)
+        rp_u = 3.0 * e_eff * mass_factor * pref_scale * cos_t
+        sig_u = max(0.35 * rp_u, 0.9 * min(self.dx, 5.0))
+        g = np.exp(-0.5 * ((u - np.float32(rp_u)) / np.float32(sig_u)) ** 2) / np.float32(sig_u * math.sqrt(2.0 * math.pi))
+        # Channeling tail in crystalline semiconductors (dense-kernel coefficients).
+        ch = 0.0
+        if not plasma:
+            tilt_factor = math.exp(-((float(tilt_deg) / 6.0) ** 2))
+            mass_ch = float(np.clip(1.0 / (0.6 + (mass_amu / 50.0)), 0.35, 1.0))
+            ch = float(np.clip((0.12 + 0.08 * (e_eff / 100.0) ** 0.25) * tilt_factor * mass_ch, 0.0, 0.28))
+        if ch > 0.0:
+            lam = np.float32(max(0.8 * rp_u, 1.0))
+            tail = np.where(u > np.float32(rp_u), np.exp(-(u - np.float32(rp_u)) / lam) / lam, np.float32(0.0))
+            semi_z = semi_lut[np.clip(mz, 0, semi_lut.size - 1)]
+            tail = tail * semi_z
+            pdf_u = (np.float32(1.0 - ch) * g + np.float32(ch) * tail).astype(np.float32)
+        else:
+            pdf_u = g.astype(np.float32)
+        pdf_z = pdf_u * inv  # Jacobian du/dz
+        tot = pdf_z.sum(axis=1) * dz
+        over = tot > 1.0
+        if np.any(over):
+            pdf_z[over] /= tot[over, None]
+        prof = (np.float32(dose_cm2 * 1e7) * pdf_z).astype(np.float32)
+        comp = self._add_component(species_sym, element, cls, prof, self.surface().copy())
+        if comp is None:
+            return {"classes": float(rep.size)}
+        comp.sigma_lat_nm = float(max(0.6 * sig_u, 0.9 * min(self.dx, 5.0)))
+        comp.active_frac = float(activation_fraction)
+        comp.damage = float(np.clip(damage_alpha * 300.0 * math.sqrt(max(dose_cm2, 0.0) / 1e14) * (mass_amu / 28.0) ** 0.5, 0.0, 400.0))
+        self._touch()
+        return {"classes": float(rep.size), "rp_si_nm": float(rp_u), "drp_si_nm": float(sig_u), "channel_frac": float(ch)}
+
+    def _insitu_to_components(self) -> None:
+        """Convert uniform in-situ layer doping into diffusible profile components."""
+        todo = [(i, L) for i, L in enumerate(self.layers) if L.dopants]
+        if not todo:
+            return
+        cls, rep = self.column_classes()
+        lz = self.class_layer_z(rep)
+        surf = self.surface().copy()
+        for i, L in todo:
+            for elem, conc in L.dopants.items():
+                prof = np.where(lz == i, np.float32(conc), np.float32(0.0)).astype(np.float32)
+                comp = self._add_component(_canonical_species_symbol(elem), elem, cls, prof, surf)
+                if comp is not None:
+                    comp.active_frac = 1.0
+            L.dopants = {}
+        self._touch()
+
+    # -- anneal -------------------------------------------------------------------------------
+    @staticmethod
+    def _tridiag_solver(lower: np.ndarray, diag: np.ndarray, upper: np.ndarray) -> Callable[[np.ndarray], np.ndarray]:
+        """Factor a tridiagonal system once; return a solve(rhs) closure (LAPACK gttrf/gttrs)."""
+        try:
+            from scipy.linalg import lapack as _lapack  # type: ignore
+
+            dl, d, du, du2, ipiv, info = _lapack.dgttrf(lower, diag, upper)
+            if info == 0:
+                def _solve(rhs: np.ndarray) -> np.ndarray:
+                    x, inf2 = _lapack.dgttrs(dl, d, du, du2, ipiv, rhs)
+                    return x
+
+                return _solve
+        except Exception:
+            pass
+        n = diag.size
+
+        def _thomas(rhs: np.ndarray) -> np.ndarray:  # pure-NumPy fallback (slow loop over n)
+            c = np.zeros(n)
+            r = np.zeros(n)
+            b0 = diag[0]
+            c[0] = (upper[0] / b0) if n > 1 else 0.0
+            r[0] = rhs[0] / b0
+            for k in range(1, n):
+                m = diag[k] - lower[k - 1] * c[k - 1]
+                if k < n - 1:
+                    c[k] = upper[k] / m
+                r[k] = (rhs[k] - lower[k - 1] * r[k - 1]) / m
+            for k in range(n - 2, -1, -1):
+                r[k] -= c[k] * r[k + 1]
+            return r
+
+        return _thomas
+
+    def anneal(
+        self,
+        temperature_c: float,
+        effective_time_s: float,
+        params_by_species: Dict[str, Dict[str, float]],
+        diff_scale_lut: np.ndarray,
+    ) -> Dict[str, float]:
+        """Implicit 1D diffusion per column class with material-dependent D and TED decay."""
+        self._insitu_to_components()
+        if not self.dopants or effective_time_s <= 0.0:
+            return {"components": float(len(self.dopants))}
+        k_b = 8.617333262e-5
+        kt = k_b * (temperature_c + 273.15)
+        tau_ted = 7.7e-17 * math.exp(4.07 / max(kt, 1e-9))  # ~1 s at 1000 C, ~1e3 s at 800 C
+        surf = self.surface().copy()
+        dz = float(self.dzd)
+        stats = {"components": float(len(self.dopants)), "classes_max": 0.0, "dt_si_nm2_max": 0.0}
+        new_list: List[_LdkDopant] = []
+        for comp in self.dopants:
+            p = params_by_species.get(comp.species) or params_by_species.get("AS") or {}
+            d_si = float(p.get("D0", 6e-3)) * math.exp(-float(p.get("Ea", 4.05)) / max(kt, 1e-9)) * 1e14  # nm^2/s
+            t = float(effective_time_s)
+            ted_t = comp.damage * tau_ted * (1.0 - math.exp(-t / max(tau_ted, 1e-12))) if comp.damage > 0.0 else 0.0
+            dt_si = d_si * (t + ted_t)  # integrated D*t in silicon (nm^2)
+            comp.damage = comp.damage * math.exp(-t / max(tau_ted, 1e-12))
+            vq = np.rint(comp.valid_top / np.float32(dz)).astype(np.int32)
+            cls_new, rep = self.column_classes(extra=[comp.cls, vq])
+            old_c = comp.cls.reshape(-1)[rep]
+            vt_rep = comp.valid_top.reshape(-1)[rep]
+            margin = int(math.ceil(6.0 * math.sqrt(max(2.0 * dt_si, 0.0)) / dz)) + 2
+            w0 = max(0, comp.z0 - margin)
+            w1 = min(self.nzd, comp.z0 + comp.profiles.shape[1] + margin)
+            nw = w1 - w0
+            ncls = int(rep.size)
+            prof = np.zeros((ncls, nw), dtype=np.float64)
+            a0 = comp.z0 - w0
+            prof[:, a0 : a0 + comp.profiles.shape[1]] = comp.profiles[old_c]
+            zc = (np.arange(w0, w1, dtype=np.float64) + 0.5) * dz
+            prof[zc[None, :] > vt_rep[:, None]] = 0.0
+            mz = self.class_material_z(rep)[:, w0:w1]
+            drel = diff_scale_lut[np.clip(mz, 0, diff_scale_lut.size - 1)].astype(np.float64)
+            drel[mz == 0] = 0.0
+            prof[mz == 0] = 0.0
+            stats["classes_max"] = max(stats["classes_max"], float(ncls))
+            stats["dt_si_nm2_max"] = max(stats["dt_si_nm2_max"], float(dt_si))
+            if dt_si > 1e-6 and nw > 1:
+                # Face diffusivities: harmonic mean; zero across voids and between classes.
+                face = np.zeros((ncls, nw - 1), dtype=np.float64)
+                a, b = drel[:, :-1], drel[:, 1:]
+                ok = (a > 0.0) & (b > 0.0)
+                face[ok] = 2.0 * a[ok] * b[ok] / (a[ok] + b[ok])
+                nsub = 4 if dt_si / (dz * dz) < 4.0 else 12
+                lam = (dt_si / nsub) / (dz * dz)
+                off = np.zeros((ncls, nw), dtype=np.float64)
+                off[:, :-1] = face  # coupling k -> k+1 (last bin of each class has 0)
+                off_flat = off.reshape(-1)[:-1]
+                diag = np.ones(ncls * nw, dtype=np.float64)
+                diag += lam * off.reshape(-1)
+                diag[1:] += lam * off_flat
+                solve = self._tridiag_solver(-lam * off_flat, diag, -lam * off_flat)
+                x = prof.reshape(-1)
+                for _ in range(nsub):
+                    x = solve(x)
+                prof = np.clip(x.reshape(ncls, nw), 0.0, None)
+            nc = _LdkDopant(comp.species, comp.element, cls_new, prof.astype(np.float32), surf, w0)
+            z_a, z_b = self._window(nc.profiles)
+            if z_b > z_a:
+                nc.profiles = _ldk_freeze(np.ascontiguousarray(nc.profiles[:, z_a:z_b]))
+                nc.z0 = w0 + z_a
+            nc.sigma_lat_nm = math.sqrt(comp.sigma_lat_nm ** 2 + 2.0 * dt_si)
+            nc.damage = comp.damage
+            sol = float(p.get("solubility", 1e21)) * math.exp(-0.12 * max(1000.0 - temperature_c, 0.0) / 1000.0)
+            nc.active_cap = max(comp.active_cap, sol)
+            nc.active_frac = comp.active_frac
+            new_list.append(nc)
+        self.dopants = new_list
+        self._touch()
+        return stats
+
+    # -- materialization ----------------------------------------------------------------------
+    def proxy_factor(self, budget_voxels: int = 0) -> int:
+        budget = int(budget_voxels or LARGE_DOMAIN_PROXY_VOXELS)
+        f = 1
+        while math.ceil(self.nx / f) * math.ceil(self.ny / f) * math.ceil(self.nz / f) > budget:
+            f += 1
+        return f
+
+    def _sample_axes(self, f: int, region: Optional[Tuple[int, int, int, int]] = None) -> Tuple[np.ndarray, np.ndarray]:
+        x0, x1, y0, y1 = region if region is not None else (0, self.nx, 0, self.ny)
+        xs = np.minimum(np.arange(x0, x1, f) + f // 2, x1 - 1).astype(np.int64)
+        ys = np.minimum(np.arange(y0, y1, f) + f // 2, y1 - 1).astype(np.int64)
+        return xs, ys
+
+    def _layer_index_volume(self, xs: np.ndarray, ys: np.ndarray, zc: np.ndarray) -> np.ndarray:
+        """Layer index at sample columns (xs x ys) and heights zc: (len(xs), len(ys), len(zc))."""
+        px, py, pz = xs.size, ys.size, zc.size
+        cnt = np.zeros((px, py, pz + 1), dtype=np.int16)
+        acc = np.zeros((px, py), dtype=np.float32)
+        ii, jj = np.meshgrid(np.arange(px), np.arange(py), indexing="ij")
+        for L in self.layers:
+            t = L.thk
+            tv = t[np.ix_(xs, ys)] if isinstance(t, np.ndarray) else np.float32(t)
+            acc = acc + tv
+            k = np.searchsorted(zc, acc, side="left")  # samples with zc >= top belong to the next layer
+            np.add.at(cnt, (ii, jj, np.clip(k, 0, pz)), 1)
+        return np.cumsum(cnt, axis=2, dtype=np.int16)[:, :, :pz]
+
+    def material_volume(self, xs: np.ndarray, ys: np.ndarray, zc: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        idx = self._layer_index_volume(xs, ys, zc)
+        lut = self.layer_mats().astype(np.uint16)
+        return lut[np.clip(idx, 0, len(self.layers))], idx
+
+    def dopant_volume(self, xs: np.ndarray, ys: np.ndarray, zc: np.ndarray, layer_idx: np.ndarray, pitch_nm: float, semi_lut: np.ndarray, mat_vol: np.ndarray) -> Tuple[np.ndarray, np.ndarray, Dict[str, np.ndarray]]:
+        """Total, active and per-element dopant concentration on the sample grid (cm^-3)."""
+        shape = (xs.size, ys.size, zc.size)
+        total = np.zeros(shape, dtype=np.float32)
+        active = np.zeros(shape, dtype=np.float32)
+        by_elem: Dict[str, np.ndarray] = {}
+        solid = mat_vol != 0
+        semi = semi_lut[np.clip(mat_vol.astype(np.int32), 0, semi_lut.size - 1)]
+        kz = np.clip((zc / np.float32(self.dzd)).astype(np.int64), 0, self.nzd - 1)
+        for d in self.dopants:
+            c = d.cls[np.ix_(xs, ys)]
+            k = kz - d.z0
+            inside = (k >= 0) & (k < d.profiles.shape[1])
+            if not np.any(inside):
+                continue
+            vol = np.zeros(shape, dtype=np.float32)
+            kk = np.clip(k, 0, d.profiles.shape[1] - 1)
+            vol[:, :, inside] = d.profiles[c][:, :, kk[inside]]
+            vt = d.valid_top[np.ix_(xs, ys)]
+            vol[zc[None, None, :] > vt[:, :, None]] = 0.0
+            s_px = d.sigma_lat_nm / max(pitch_nm, 1e-9)
+            if s_px >= 0.35:
+                vol = _fast_gaussian_filter(vol, (s_px, s_px, 0.0), mode="nearest")
+            vol[~solid] = 0.0
+            total += vol
+            if d.active_cap > 0.0:
+                active += np.where(semi, np.minimum(vol, np.float32(d.active_cap)), np.float32(0.0))
+            else:
+                active += vol * np.float32(d.active_frac)
+            if d.element:
+                by_elem[d.element] = by_elem.get(d.element, 0.0) + vol
+        for i, L in enumerate(self.layers):
+            for elem, conc in (L.dopants or {}).items():
+                m = layer_idx == i
+                if np.any(m):
+                    total[m] += np.float32(conc)
+                    active[m] += np.float32(conc)
+                    arr = by_elem.get(elem)
+                    if not isinstance(arr, np.ndarray):
+                        arr = np.zeros(shape, dtype=np.float32)
+                    arr[m] += np.float32(conc)
+                    by_elem[elem] = arr
+        return total, active, {k: v for k, v in by_elem.items() if isinstance(v, np.ndarray)}
+
+    def cross_section(self, axis: str, index: int, nz_out: int = 0) -> Tuple[np.ndarray, float]:
+        """Full lateral resolution material slice: (n_lateral, nz_out) uint16 and the z pitch (nm)."""
+        nz_o = int(nz_out or min(self.nz, 4096))
+        zc = ((np.arange(nz_o, dtype=np.float32) + np.float32(0.5)) * np.float32(self.z_max_nm / nz_o)).astype(np.float32)
+        ax = str(axis).lower()
+        if ax == "x":
+            xs = np.array([int(np.clip(index, 0, self.nx - 1))], dtype=np.int64)
+            ys = np.arange(self.ny, dtype=np.int64)
+            mat, _ = self.material_volume(xs, ys, zc)
+            return mat[0], self.z_max_nm / nz_o
+        xs = np.arange(self.nx, dtype=np.int64)
+        ys = np.array([int(np.clip(index, 0, self.ny - 1))], dtype=np.int64)
+        mat, _ = self.material_volume(xs, ys, zc)
+        return mat[:, 0, :], self.z_max_nm / nz_o
+
+    def plan_view(self, z_nm: float) -> np.ndarray:
+        """Material map at height z (full lateral resolution)."""
+        out = np.zeros((self.nx, self.ny), dtype=np.uint16)
+        acc = np.zeros((self.nx, self.ny), dtype=np.float32)
+        z = np.float32(z_nm)
+        for i, L in enumerate(self.layers):
+            t = self.thk(i)
+            inside = (acc <= z) & (z < acc + t)
+            out[inside] = np.uint16(L.mat)
+            acc = acc + t
+        return out
+
+    def summary(self) -> Dict[str, Any]:
+        mats: Dict[str, float] = {}
+        for i, L in enumerate(self.layers):
+            name = "Void" if L.mat == 0 else self.material_db.material(L.mat).name
+            mats[name] = mats.get(name, 0.0) + float(self.thk(i).mean())
+        return {
+            "kernel": "layered",
+            "grid_shape": [self.nx, self.ny, self.nz],
+            "voxel_nm": self.dx,
+            "layers": len(self.layers),
+            "dopant_components": len(self.dopants),
+            "memory_mb": round(self.memory_bytes() / 1e6, 2),
+            "dense_equivalent_mb": round(self.nx * self.ny * self.nz * 2 / 1e6, 1),
+            "mean_thickness_nm": {k: round(v, 3) for k, v in mats.items()},
+        }
+
+
 class ProcessModel:
     def __init__(
         self,
@@ -7385,9 +8881,15 @@ class ProcessModel:
         grid_shape: Tuple[int, int, int] = (192, 192, 160),
         voxel_size_nm: float = 5.0,
         max_workers: Optional[int] = None,
+        kernel_mode: Optional[str] = None,
     ) -> None:
         self.material_db = material_db
         self.grid_shape = grid_shape
+        # Kernel selection: dense voxels, or the layered column kernel for large domains.
+        self.kernel_mode = str(kernel_mode or LARGE_DOMAIN_KERNEL_MODE or "auto")
+        self.layered: Optional[LayeredDomainKernel] = None
+        self._ldk_proxy: Optional["ProcessModel"] = None
+        self._ldk_revision = 0
         self.voxel_size_nm = voxel_size_nm
         # Optional log sink for WebUI "live log tail" without worker RPC.
         self._log_sink_path: Optional[Path] = None
@@ -7487,7 +8989,7 @@ class ProcessModel:
     # -- core state -------------------------------------------------------------
 
     def reset_state(self) -> None:
-        nx, ny, nz = self.grid_shape
+        nx, ny, nz = self._ldk_alloc_shape() if getattr(self, "layered", None) is not None else self.grid_shape
         self.grid = np.zeros((nx, ny, nz), dtype=np.uint16)
         # Large per-voxel physics fields are allocated lazily (multi-user WebUI keeps one ProcessModel
         # per session; eager allocation would multiply memory by user count).
@@ -7560,12 +9062,14 @@ class ProcessModel:
         try:
             self.grid_shape = (nx, ny, nz)
             self.voxel_size_nm = voxel
+            self._ldk_configure()
             self.reset_state()
         except MemoryError as exc:
             # Restore the previous (working) domain so the simulator remains usable after a failed resize.
             try:
                 self.grid_shape = tuple(int(v) for v in prev_shape)
                 self.voxel_size_nm = float(prev_voxel)
+                self._ldk_configure()
                 self.reset_state()
             except Exception:
                 pass
@@ -7584,6 +9088,9 @@ class ProcessModel:
     # -- material helpers -------------------------------------------------------
 
     def build_substrate(self, material_name: str, thickness_nm: float, *, emit_log: bool = True) -> None:
+        if getattr(self, "layered", None) is not None:
+            self._ldk_init_stack([(material_name, float(thickness_nm))], emit_log=emit_log)
+            return
         mat_id = self.material_db.id_for(material_name)
         layers = max(1, int(round(thickness_nm / self.voxel_size_nm)))
         layers = min(layers, self.grid.shape[2])
@@ -8111,6 +9618,8 @@ class ProcessModel:
         compression: str = "dense",
         compression_kwargs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        if getattr(self, "layered", None) is not None:
+            return self._ldk_snapshot()
         compression_kwargs = compression_kwargs or {}
         spill_dir_raw = compression_kwargs.get("spill_dir") if isinstance(compression_kwargs, dict) else None
         spill_tag_raw = compression_kwargs.get("spill_tag") if isinstance(compression_kwargs, dict) else None
@@ -8336,6 +9845,14 @@ class ProcessModel:
         progress_label: str = "",
     ) -> None:
         import zlib
+
+        if isinstance(state, dict) and str(state.get("kernel", "")) == "layered":
+            self._ldk_restore(state)
+            return
+        if getattr(self, "layered", None) is not None:
+            # Dense snapshot restored into a layered model: fall back to the dense kernel.
+            self.layered = None
+            self._ldk_proxy = None
 
         def _unpack_field(blob: Any) -> Optional[np.ndarray]:
             if blob is None:
@@ -8563,6 +10080,9 @@ class ProcessModel:
         softbake_time_s: float,
         resist_material: Any = "Photoresist",
     ) -> None:
+        if self.layered is not None:
+            self._ldk_spin_resist(float(thickness_nm), resist_type, resist_material, float(softbake_temp_c), float(softbake_time_s))
+            return
         mat_name = _resolve_material_name_any(self.material_db, resist_material) or "Photoresist"
         try:
             mat_id = int(self.material_db.id_for(mat_name))
@@ -8888,6 +10408,165 @@ class ProcessModel:
             ]
         return _store(modes)
 
+    # -- band-limited Hopkins imaging ----------------------------------------------------------
+    # The projection pupil passes spatial frequencies |f| <= (1 + sigma) * NA / lambda only, so every
+    # coherent field carries (2kc+1)^2 Fourier coefficients and the partially coherent intensity is
+    # band-limited to 2kc. Fields and intensity are evaluated on a small FFT grid with more than
+    # 4kc samples per axis (exact sampling, no aliasing) and the summed intensity is interpolated to
+    # the full grid by zero-padding its spectrum (exact for a band-limited function). The result
+    # equals the full-grid Hopkins sum to floating-point precision; cost and memory per source mode
+    # depend on the optical bandwidth only, not on the lateral grid size.
+    @staticmethod
+    def _hopkins_fast_len(n: int) -> int:
+        n = int(max(n, 1))
+        if _scipy_fft is not None:
+            try:
+                return int(_scipy_fft.next_fast_len(n))
+            except Exception:
+                pass
+        m = n
+        while True:
+            k = m
+            for p in (2, 3, 5):
+                while k % p == 0:
+                    k //= p
+            if k == 1:
+                return m
+            m += 1
+
+    def _tcc_modes_on_freqs(
+        self,
+        fx: np.ndarray,
+        fy: np.ndarray,
+        wavelength_nm: float,
+        numerical_aperture: float,
+        sigma: float,
+        focus_nm: float,
+        cache_key: Tuple[Any, ...],
+    ) -> List[TCCMode]:
+        """TCC (SOCS) modes on the given frequency vectors (1/m); same algebra as _get_tcc_modes."""
+        cached = self._tcc_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        def _store(modes: List[TCCMode]) -> List[TCCMode]:
+            self._tcc_cache[cache_key] = modes
+            if len(self._tcc_cache) > 12:
+                self._tcc_cache.pop(next(iter(self._tcc_cache)))
+            return modes
+
+        lambda_m = max(wavelength_nm, 1.0) * 1e-9
+        na = max(numerical_aperture, 0.05)
+        pupil_radius = na / lambda_m
+        focus_m = focus_nm * 1e-9
+        bx, by = int(fx.size), int(fy.size)
+        rows: List[np.ndarray] = []
+        for sx, sy, weight in self._generate_source_samples(sigma):
+            fx_shift = fx[:, None] - np.float32(sx * pupil_radius)
+            fy_shift = fy[None, :] - np.float32(sy * pupil_radius)
+            k2 = fx_shift * fx_shift + fy_shift * fy_shift
+            aperture = k2 <= np.float32(pupil_radius * pupil_radius)
+            if not np.any(aperture):
+                continue
+            sqrt_w = math.sqrt(max(weight, 0.0))
+            tr = np.zeros((bx, by), dtype=np.complex64)
+            if focus_nm != 0.0:
+                tr[aperture] = np.complex64(sqrt_w) * np.exp(1j * np.float32(math.pi * lambda_m * focus_m) * k2[aperture]).astype(np.complex64, copy=False)
+            else:
+                tr[aperture] = np.complex64(sqrt_w)
+            rows.append(tr.reshape(-1))
+        if not rows:
+            return _store([TCCMode(transfer=np.ones((bx, by), dtype=np.complex64), polarization=np.float32(1.0))])
+        if len(rows) == 1:
+            return _store([TCCMode(transfer=rows[0].reshape(bx, by), polarization=np.float32(1.0))])
+        R = np.stack(rows, axis=0)
+        gram = (np.conj(R).astype(np.complex128) @ R.T.astype(np.complex128))
+        try:
+            evals, evecs = np.linalg.eigh(gram)
+        except np.linalg.LinAlgError:
+            return _store([TCCMode(transfer=r.reshape(bx, by), polarization=np.float32(1.0)) for r in rows])
+        order = np.argsort(evals.real)[::-1]
+        s = np.sqrt(np.clip(evals.real[order], 0.0, None))
+        evecs = evecs[:, order]
+        tol = float(s[0] * 1e-3) if s.size else 0.0
+        modes: List[TCCMode] = []
+        for idx, singular in enumerate(s):
+            if float(singular) < tol:
+                break
+            vec = (np.conj(evecs[:, idx]).astype(np.complex64) @ R).reshape(bx, by)
+            modes.append(TCCMode(transfer=vec.astype(np.complex64, copy=False), polarization=np.float32(1.0)))
+        return _store(modes)
+
+    def _hopkins_bandlimited(
+        self,
+        mask: np.ndarray,
+        wavelength_nm: float,
+        numerical_aperture: float,
+        sigma: float,
+        focus_nm: float,
+    ) -> Optional[np.ndarray]:
+        """Hopkins aerial image via the band-limited spectrum; None when the grid is too coarse to gain."""
+        nx, ny = (int(v) for v in mask.shape)
+        voxel = float(self.voxel_size_nm)
+        lam = max(float(wavelength_nm), 1.0)
+        na = max(float(numerical_aperture), 0.05)
+        sig = float(np.clip(sigma, 0.01, 0.99))
+        f_c = (1.0 + sig) * na / lam  # cycles per nm
+        kcx = int(math.ceil(f_c * nx * voxel)) + 1
+        kcy = int(math.ceil(f_c * ny * voxel)) + 1
+        if not (4 * kcx + 2 < nx and 4 * kcy + 2 < ny):
+            return None
+        mx = self._hopkins_fast_len(4 * kcx + 2)
+        my = self._hopkins_fast_len(4 * kcy + 2)
+        if mx >= nx or my >= ny:
+            return None
+        fftmod = _scipy_fft if _scipy_fft is not None else np.fft
+        kw: Dict[str, Any] = {"workers": max(1, int(getattr(self, "max_workers", 1) or 1))} if _scipy_fft is not None else {}
+        big = nx * ny > (1 << 22)
+        rdt = np.float32 if big else np.float64
+        cdt = np.complex64 if big else np.complex128
+        # Low-frequency mask coefficients (|k| <= kc) from the full-grid real FFT.
+        m_hat = fftmod.rfft2(np.asarray(mask, dtype=rdt), **kw)
+        kx_s = np.fft.fftfreq(mx, d=1.0 / mx).astype(np.int64)  # signed integer wavenumbers on the small grid
+        ky_s = np.fft.fftfreq(my, d=1.0 / my).astype(np.int64)
+        in_x = np.abs(kx_s) <= kcx
+        in_y = np.abs(ky_s) <= kcy
+        spec = np.zeros((mx, my), dtype=np.complex128)
+        ix = np.nonzero(in_x)[0]
+        for jy in np.nonzero(in_y)[0]:
+            k_y = int(ky_s[jy])
+            if k_y >= 0:
+                col = m_hat[:, k_y]
+            else:  # Hermitian symmetry of the real mask: M(kx, -ky) = conj(M(-kx, ky))
+                col = np.conj(m_hat[(-np.arange(nx)) % nx, -k_y])
+            spec[ix, jy] = col[kx_s[ix] % nx]
+        del m_hat
+        spec *= float(mx * my) / float(nx * ny)
+        voxel_m = voxel * 1e-9
+        fx = (kx_s.astype(np.float64) / (nx * voxel_m)).astype(np.float32)
+        fy = (ky_s.astype(np.float64) / (ny * voxel_m)).astype(np.float32)
+        key = ("bandlimited", mx, my, nx, ny, voxel, float(wavelength_nm), float(numerical_aperture), float(sigma), float(focus_nm))
+        modes = self._tcc_modes_on_freqs(fx, fy, wavelength_nm, numerical_aperture, sigma, focus_nm, key)
+        inten = np.zeros((mx, my), dtype=np.float64)
+        for mode in modes:
+            field = fftmod.ifft2(spec * mode.transfer, **kw)
+            inten += (field.real * field.real + field.imag * field.imag) * float(mode.polarization)
+        # Exact band-limited interpolation of the intensity (bandwidth 2kc) to the full grid.
+        i_hat = fftmod.rfft2(inten, **kw) * (float(nx * ny) / float(mx * my))
+        kx2 = 2 * kcx
+        ky2 = 2 * kcy
+        full = np.zeros((nx, ny // 2 + 1), dtype=cdt)
+        rows_s = np.r_[0 : kx2 + 1, mx - kx2 : mx]
+        rows_f = np.r_[0 : kx2 + 1, nx - kx2 : nx]
+        full[rows_f, : ky2 + 1] = i_hat[rows_s, : ky2 + 1]
+        aerial = fftmod.irfft2(full, s=(nx, ny), **kw)
+        del full
+        aerial = np.asarray(aerial, dtype=np.float64)
+        max_val = float(aerial.max()) if aerial.size else 0.0
+        if max_val > 0.0:
+            aerial /= max_val
+        return aerial
+
     def _hopkins_aerial_image(
         self,
         mask_density: np.ndarray,
@@ -8900,6 +10579,13 @@ class ProcessModel:
         if mask.ndim != 2:
             raise ValueError("Mask density must be 2-D")
         nx, ny = mask.shape
+        if os.environ.get("TCAD_HOPKINS_FULLGRID", "").strip() not in {"1", "true", "yes"}:
+            try:
+                fast = self._hopkins_bandlimited(mask, wavelength_nm, numerical_aperture, sigma, focus_nm)
+            except MemoryError:
+                fast = None
+            if fast is not None:
+                return fast
         modes = self._get_tcc_modes(nx, ny, wavelength_nm, numerical_aperture, sigma, focus_nm)
         mask_fft = np.fft.fft2(mask)
         aerial = np.zeros_like(mask, dtype=np.float64)
@@ -9065,6 +10751,10 @@ class ProcessModel:
         quench_rate: float,
         deprotect_rate: float,
     ) -> None:
+        if self.layered is not None:
+            if time_s > 0.0:
+                self._ldk_peb(float(temperature_c), float(time_s), float(diffusion_prefactor_cm2_s), float(activation_energy_ev), float(quench_rate), float(deprotect_rate))
+            return
         if time_s <= 0.0 or self._resist_state is None:
             return
         resist_id = getattr(self, "resist_material_id", None)
@@ -9290,7 +10980,7 @@ class ProcessModel:
         self._refresh_open_mask()
         self._invalidate_mesh_cache([resist_id])
 
-    def expose_resist(
+    def _exposure_aerial_image(
         self,
         pattern: str,
         critical_dimension_nm: float,
@@ -9300,12 +10990,13 @@ class ProcessModel:
         numerical_aperture: float,
         partial_coherence: float,
         focus_nm: float,
-        dose_mj_cm2: float,
         mask_override: Optional[np.ndarray] = None,
         opc: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        if dose_mj_cm2 <= 0.0:
-            return
+    ) -> Tuple[np.ndarray, np.ndarray, float, float, float, str]:
+        """Mask density (+OPC bias) and normalized aerial image on the lateral grid (2D only).
+
+        Shared by the dense exposure and the large-domain layered kernel.
+        """
         if mask_override is not None:
             mask_density = np.clip(mask_override.astype(np.float32, copy=False), 0.0, 1.0)
         else:
@@ -9413,6 +11104,32 @@ class ProcessModel:
         else:
             aerial = self._hopkins_aerial_image(mask_density, wavelength_nm, na, sigma, focus_nm).astype(np.float32, copy=False)
         aerial = np.clip(aerial, 0.0, 1.0)
+        return mask_density, aerial, float(wavelength_nm), float(na), float(sigma), resist_kind
+
+    def expose_resist(
+        self,
+        pattern: str,
+        critical_dimension_nm: float,
+        pitch_nm: float,
+        orientation_deg: float,
+        wavelength_nm: float,
+        numerical_aperture: float,
+        partial_coherence: float,
+        focus_nm: float,
+        dose_mj_cm2: float,
+        mask_override: Optional[np.ndarray] = None,
+        opc: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if dose_mj_cm2 <= 0.0:
+            return
+        if self.layered is not None:
+            self._ldk_expose(pattern, float(critical_dimension_nm), float(pitch_nm), float(orientation_deg), float(wavelength_nm),
+                             float(numerical_aperture), float(partial_coherence), float(focus_nm), float(dose_mj_cm2), mask_override, opc)
+            return
+        mask_density, aerial, wavelength_nm, na, sigma, resist_kind = self._exposure_aerial_image(
+            pattern, critical_dimension_nm, pitch_nm, orientation_deg, wavelength_nm,
+            numerical_aperture, partial_coherence, focus_nm, mask_override=mask_override, opc=opc,
+        )
         if aerial.size:
             contrast = float(aerial.std())
             if contrast < 0.02:
@@ -9507,6 +11224,9 @@ class ProcessModel:
         threshold_mj_cm2: float,
     ) -> None:
         if develop_time_s <= 0.0:
+            return
+        if self.layered is not None:
+            self._ldk_develop(float(develop_time_s), float(dissolution_rate_nm_min), float(contrast), float(threshold_mj_cm2))
             return
         mat_resist = getattr(self, "resist_material_id", None)
         try:
@@ -9705,6 +11425,10 @@ class ProcessModel:
         epi_seed_tags: Optional[Sequence[str]] = None,
     ) -> None:
         if thickness_nm <= 0:
+            return
+        if self.layered is not None:
+            self._ldk_deposit(material_name, float(thickness_nm), method, coverage, float(directionality), float(gap_fill_bias_nm), float(sticking),
+                              dopant_element, float(dopant_concentration_cm3 or 0.0), epi_seed_material_ids, epi_seed_surface_groups, epi_seed_tags)
             return
         mat_id = self.material_db.id_for(material_name)
         material = self.material_db.material(mat_id)
@@ -12183,6 +13907,7 @@ class ProcessModel:
         self._advanced_surface_cache[cache_key] = results
         return results
 
+    @_ldk_view_delegate
     def get_smooth_surfaces(
         self,
         material_filter: Optional[int] = None,
@@ -12292,6 +14017,12 @@ class ProcessModel:
         stop_on_material: Any = None,
         **kwargs: Any,
     ) -> None:
+        if self.layered is not None:
+            if float(time_s) > 0.0:
+                self._ldk_etch(target_material, chemistry, float(time_s), float(bias_nm), float(override_rate_ang_min or 0.0), float(selectivity_to_resist or 0.0),
+                               float(sidewall_angle_deg), co_material_selectivity, float(neutral_flux_scale), float(passivation_rate), stop_on_material,
+                               float(pressure_mtorr), float(bias_voltage_v))
+            return
         # Compatibility: callers may expand dicts that contain keys that are not valid Python
         # identifiers (e.g. "rate_mode!"). Accept and ignore unknown kwargs instead of crashing.
         try:
@@ -13991,6 +15722,9 @@ class ProcessModel:
     ) -> None:
         if time_s <= 0.0:
             return
+        if self.layered is not None:
+            self._ldk_cmp(float(target_height_nm), float(pressure_psi), float(time_s), float(preston_coeff), selectivity_spec)
+            return
         voxel_nm = float(max(self.voxel_size_nm, 1e-6))
         target_layer = max(int(round(target_height_nm / voxel_nm)), 0)
         nx, ny = self.height_map.shape
@@ -14621,6 +16355,9 @@ class ProcessModel:
     ) -> None:
         if dose_cm2 <= 0.0:
             return
+        if self.layered is not None:
+            self._ldk_implant(species, float(dose_cm2), float(energy_kev), float(tilt_deg), method, float(bias_voltage_v or 0.0))
+            return
         self._ensure_defect_fields()
         method_key = method.lower()
         if method_key in {"beam", "plasma"}:
@@ -14828,6 +16565,9 @@ class ProcessModel:
         ramp_rate_c_s: float,
     ) -> None:
         if time_s <= 0.0:
+            return
+        if self.layered is not None:
+            self._ldk_anneal(float(temperature_c), float(time_s), ambient, float(ramp_rate_c_s))
             return
         self._ensure_defect_fields()
         voxel_nm = float(max(self.voxel_size_nm, 1e-6))
@@ -15062,14 +16802,16 @@ class ProcessModel:
 
             if species_key == "B":
                 I_excess = np.maximum(I_field - I_eq, 0.0)
-                bic_creation = bic_form * I_excess * active
+                # Exponential (bounded) transfer between active B and BICs: the amount moved in dt
+                # never exceeds the source population, so boron is conserved for any rate product.
                 # BIC formation only makes sense in semiconductors (avoid "eating" dopants in oxides).
-                bic_creation = np.where(semi_mask, bic_creation, 0.0)
-                bic_dissolution = bic_diss * cluster_b
-                bic_dissolution = np.where(semi_mask, bic_dissolution, 0.0)
-                active = active - dt * bic_creation
-                cluster_b = cluster_b + dt * (bic_creation - bic_dissolution)
-                I_field = I_field + dt * (-bic_creation + 0.5 * bic_dissolution)
+                # B + I -> BIC is 1:1, so the transfer is bounded by the smaller population.
+                pair = np.minimum(active, I_excess)
+                bic_creation_dt = np.where(semi_mask, pair * -np.expm1(-bic_form * np.maximum(active, I_excess) * dt), 0.0)
+                bic_dissolution_dt = np.where(semi_mask, cluster_b * -np.expm1(-bic_diss * dt), 0.0)
+                active = active - bic_creation_dt + bic_dissolution_dt
+                cluster_b = cluster_b + bic_creation_dt - bic_dissolution_dt
+                I_field = I_field - bic_creation_dt + 0.5 * bic_dissolution_dt
 
             # Precipitation / reactivation only in semiconductors (keep dopant mass in non-semi layers).
             excess_active = np.maximum(active - solubility, 0.0)
@@ -15517,6 +17259,9 @@ class ProcessModel:
 
         where a*Base -> c*Product (other reactants are gaseous).
         """
+        if self.layered is not None:
+            self._ldk_surface_reaction(reaction, target, ambient, float(temperature_c), float(time_s), coverage, float(target_thickness_nm or 0.0))
+            return
 
         try:
             target_thickness_nm = float(target_thickness_nm)
@@ -16512,12 +18257,14 @@ class ProcessModel:
 
     # -- analysis ---------------------------------------------------------------
 
+    @_ldk_view_delegate
     def get_voxel_rendering(self) -> Tuple[np.ndarray, np.ndarray]:
         occupied = self.grid != 0
         palette = self.material_db.palette()
         colors = palette[self.grid]
         return occupied, colors
 
+    @_ldk_view_delegate
     def get_surface_render(self) -> Tuple[np.ndarray, np.ndarray]:
         """Return height (nm) and top-surface colors for accelerated plotting."""
         height_nm = self.height_map.astype(np.float64) * self.voxel_size_nm
@@ -16530,6 +18277,7 @@ class ProcessModel:
         colors = palette[top_material]
         return height_nm, colors
 
+    @_ldk_view_delegate
     def get_material_boxes(self) -> List[Tuple[int, Tuple[int, int, int, int, int, int]]]:
         cached = self._material_boxes_cache
         if cached is not None:
@@ -16583,6 +18331,7 @@ class ProcessModel:
         self._material_boxes_cache = boxes
         return boxes
 
+    @_ldk_view_delegate
     def get_material_layer_summary(self) -> List[Dict[str, Any]]:
         cached = self._material_layer_summary_cache
         if cached is not None:
@@ -16972,6 +18721,7 @@ class ProcessModel:
         self._component_patch_cache[cache_key] = patches
         return patches
 
+    @_ldk_view_delegate
     def get_material_components_summary(self, material_id: int) -> List[Dict[str, Any]]:
         components = self._compute_material_components(material_id)
         summary: List[Dict[str, Any]] = []
@@ -16992,6 +18742,7 @@ class ProcessModel:
             )
         return summary
 
+    @_ldk_view_delegate
     def iter_material_surface_components(
         self,
         face_limit: int = 60000,
@@ -17010,6 +18761,7 @@ class ProcessModel:
                     continue
                 yield mat_id, idx, triangles
 
+    @_ldk_view_delegate
     def get_material_surfaces(
         self,
         face_limit: int = 20000,
@@ -17042,6 +18794,8 @@ class ProcessModel:
         return surfaces
 
     def get_cross_section(self, axis: str, index: int) -> np.ndarray:
+        if getattr(self, "layered", None) is not None:
+            return self._ldk_cross_section(axis, index)
         axis = str(axis).strip().lower()
         if axis == "x":
             index = int(clamp(index, 0, self.grid.shape[0] - 1))
@@ -17053,6 +18807,8 @@ class ProcessModel:
         return self.grid[:, :, index]
 
     def get_doping_slice(self, axis: str, index: int) -> np.ndarray:
+        if getattr(self, "layered", None) is not None and getattr(self, "_ldk_proxy", None) is not None:
+            return self._ldk_doping_slice(axis, index)
         doping = getattr(self, "doping", None)
         if doping is None or not isinstance(doping, np.ndarray):
             nx, ny, nz = self.grid.shape
@@ -17079,10 +18835,13 @@ class ProcessModel:
         if counts.size == 0:
             return 0.0
         cd_voxels = counts.max()
+        if getattr(self, "layered", None) is not None:
+            return float(cd_voxels) * float(getattr(self, "_ldk_section_pitch_nm", self.voxel_size_nm))
         return cd_voxels * self.voxel_size_nm
 
     # -- hard-coded metrology helpers -----------------------------------------
 
+    @_ldk_view_delegate
     def measure_feature_metrics_2d(self, mask: Any, *, max_lines: int = 48) -> Dict[str, Any]:
         """Estimate CD/pitch stats from a 2D boolean mask (lightweight; not metrology-grade)."""
         try:
@@ -17175,6 +18934,7 @@ class ProcessModel:
             out["pitch_nm_p50"] = float(np.percentile(p, 50)) * voxel_nm
         return out
 
+    @_ldk_view_delegate
     def measure_column_stack(
         self,
         x: int,
@@ -17237,6 +18997,7 @@ class ProcessModel:
                 prev = int(cur) if cur is not None else int(prev)
         return out
 
+    @_ldk_view_delegate
     def measure_material_inventory(
         self,
         *,
@@ -17309,6 +19070,7 @@ class ProcessModel:
                 break
         return rows
 
+    @_ldk_view_delegate
     def measure_material_interfaces(
         self,
         *,
@@ -17483,6 +19245,7 @@ class ProcessModel:
             )
         return out
 
+    @_ldk_view_delegate
     def measure_component_diameters_2d(
         self,
         mask: Any,
@@ -17592,6 +19355,7 @@ class ProcessModel:
             out["samples_um"] = []
         return out
 
+    @_ldk_view_delegate
     def measure_metrology_bundle(
         self,
         *,
@@ -17637,6 +19401,7 @@ class ProcessModel:
             pass
         return out
 
+    @_ldk_view_delegate
     def compute_metrics(self) -> List[Tuple[str, str]]:
         metrics: List[Tuple[str, str]] = []
         max_height = self.height_map.max() * self.voxel_size_nm
@@ -17675,6 +19440,7 @@ class ProcessModel:
             metrics.append(("Activation ratio", f"{activation_ratio:.2f}"))
         return metrics
 
+    @_ldk_view_delegate
     def export_3d_structure(
         self,
         directory: Path,
@@ -17982,6 +19748,7 @@ class ProcessModel:
                 writer.writerow([row_idx] + [id_to_name.get(int(val), "Void") for val in row])
         return csv_path
 
+    @_ldk_view_delegate
     def export_chart_data(self, directory: Path, timestamp: str) -> List[Path]:
         directory.mkdir(parents=True, exist_ok=True)
         paths: List[Path] = []
@@ -18020,6 +19787,734 @@ class ProcessModel:
             paths.append(exposure_path)
 
         return paths
+
+
+    # -- large-domain layered kernel (see LayeredDomainKernel) ---------------------------------
+    def _ldk_wanted(self, shape: Tuple[int, int, int]) -> bool:
+        mode = str(getattr(self, "kernel_mode", LARGE_DOMAIN_KERNEL_MODE) or "auto").strip().lower()
+        if mode == "dense":
+            return False
+        if mode == "layered":
+            return True
+        return int(shape[0]) * int(shape[1]) * int(shape[2]) > int(LARGE_DOMAIN_VOXEL_THRESHOLD)
+
+    def _ldk_configure(self) -> None:
+        """Create or drop the layered kernel for the current declared domain."""
+        if self._ldk_wanted(self.grid_shape):
+            self.layered = LayeredDomainKernel(self.material_db, tuple(int(v) for v in self.grid_shape), float(self.voxel_size_nm), log=self._log)
+        else:
+            self.layered = None
+            self._ldk_proxy = None
+
+    def kernel_info(self) -> Dict[str, Any]:
+        """Kernel summary for UI/agent payloads (declared shape, proxy shape, memory)."""
+        if self.layered is None:
+            return {"kernel": "dense", "grid_shape": [int(v) for v in self.grid_shape], "voxel_nm": float(self.voxel_size_nm)}
+        info = self.layered.summary()
+        proxy = self._ldk_proxy
+        if proxy is not None:
+            info["view_shape"] = [int(v) for v in proxy.grid.shape]
+            info["view_voxel_nm"] = float(proxy.voxel_size_nm)
+        info["revision"] = int(getattr(self, "_ldk_revision", 0))
+        return info
+
+    def set_kernel_mode(self, mode: str) -> None:
+        """Select "auto", "dense" or "layered"; re-initializes the domain when the kernel changes."""
+        m = str(mode or "auto").strip().lower()
+        if m not in {"auto", "dense", "layered"}:
+            raise ValueError("kernel mode must be auto, dense or layered")
+        self.kernel_mode = m
+        want = self._ldk_wanted(self.grid_shape)
+        if want != (self.layered is not None):
+            self.configure_domain(self.grid_shape, self.voxel_size_nm)
+
+    @property
+    def is_layered(self) -> bool:
+        return getattr(self, "layered", None) is not None
+
+    def lateral_shape(self) -> Tuple[int, int]:
+        """Declared lateral resolution (nx, ny); masks should be resampled to this shape."""
+        return (int(self.grid_shape[0]), int(self.grid_shape[1]))
+
+    def view_model(self) -> "ProcessModel":
+        """Dense model with consistent grid/voxel size for preview, slices and metrology.
+
+        Dense mode: the model itself. Layered mode: the proxy materialized from the layers.
+        """
+        proxy = getattr(self, "_ldk_proxy", None)
+        return proxy if (self.layered is not None and proxy is not None) else self
+
+    @property
+    def view_voxel_nm(self) -> float:
+        """Voxel pitch of model.grid (the proxy pitch in layered mode, else voxel_size_nm)."""
+        proxy = getattr(self, "_ldk_proxy", None)
+        if getattr(self, "layered", None) is not None and proxy is not None:
+            return float(proxy.voxel_size_nm)
+        return float(self.voxel_size_nm)
+
+    def section_pitch_nm(self) -> float:
+        """Pixel pitch of the most recent get_cross_section() image (isotropic)."""
+        if getattr(self, "layered", None) is not None:
+            return float(getattr(self, "_ldk_section_pitch_nm", self.voxel_size_nm))
+        return float(self.voxel_size_nm)
+
+    def _ldk_alloc_shape(self) -> Tuple[int, int, int]:
+        if self.layered is None:
+            return tuple(int(v) for v in self.grid_shape)  # type: ignore[return-value]
+        f = self.layered.proxy_factor()
+        nx, ny, nz = self.grid_shape
+        return (int(math.ceil(nx / f)), int(math.ceil(ny / f)), int(math.ceil(nz / f)))
+
+    def _ldk_sync_proxy(self) -> None:
+        """Materialize the layered state into the dense proxy and alias the proxy arrays here."""
+        K = self.layered
+        if K is None:
+            return
+        f = K.proxy_factor()
+        pitch = float(f) * K.dx
+        shape = self._ldk_alloc_shape()
+        proxy = getattr(self, "_ldk_proxy", None)
+        if proxy is None or tuple(proxy.grid_shape) != tuple(shape) or abs(float(proxy.voxel_size_nm) - pitch) > 1e-9:
+            proxy = ProcessModel(self.material_db, grid_shape=shape, voxel_size_nm=pitch, max_workers=self.max_workers, kernel_mode="dense")
+            self._ldk_proxy = proxy
+        xs, ys = K._sample_axes(f)
+        zc = ((np.arange(shape[2], dtype=np.float32) + np.float32(0.5)) * np.float32(pitch)).astype(np.float32)
+        mat, idx = K.material_volume(xs, ys, zc)
+        proxy.grid = np.ascontiguousarray(mat.astype(np.uint16, copy=False))
+        proxy.resist_material_id = int(self.resist_material_id or 0)
+        proxy.resist_type = self.resist_type
+        proxy._rebuild_height_map()
+        proxy._refresh_open_mask()
+        semi = self._ldk_semi_lut()
+        if K.dopants or any(L.dopants for L in K.layers):
+            tot, act, by_el = K.dopant_volume(xs, ys, zc, idx, pitch, semi, mat)
+            proxy.doping = tot
+            proxy.active_dopants = act
+            proxy.dopant_species_fields = by_el
+        else:
+            proxy.doping = None
+            proxy.active_dopants = None
+            proxy.dopant_species_fields = {}
+        if K.latent_dose is not None:
+            proxy.resist_exposure = K.latent_dose[np.ix_(xs, ys)].astype(np.float64)
+        else:
+            proxy.resist_exposure = np.zeros(shape[:2], dtype=np.float64)
+        proxy.last_implant_species = self.last_implant_species
+        proxy.history = self.history
+        proxy._invalidate_mesh_cache()
+        # Alias the proxy arrays so existing read-only consumers keep working.
+        for name in ("grid", "height_map", "open_mask", "doping", "active_dopants", "resist_exposure"):
+            setattr(self, name, getattr(proxy, name))
+        self.dopant_species_fields = proxy.dopant_species_fields
+        self.last_intensity = np.zeros(shape[:2], dtype=np.float64)
+        self._invalidate_mesh_cache()
+        self._ldk_revision = int(getattr(self, "_ldk_revision", 0)) + 1
+
+    def _ldk_semi_lut(self) -> np.ndarray:
+        n = len(self.material_db.materials()) + 1
+        lut = np.zeros(n, dtype=bool)
+        for mid, mat in self.material_db.items():
+            if 0 <= int(mid) < n:
+                lut[int(mid)] = mat.surface_group == "Semiconductor"
+        return lut
+
+    def _ldk_nmat(self) -> int:
+        return len(self.material_db.materials()) + 1
+
+    def _ldk_snapshot(self) -> Dict[str, Any]:
+        return {
+            "kernel": "layered",
+            "grid_shape": tuple(int(v) for v in self.grid_shape),
+            "voxel_size_nm": float(self.voxel_size_nm),
+            "layered": self.layered.snapshot() if self.layered is not None else None,
+            "history": list(self.history),
+            "substrate_material": self.substrate_material,
+            "substrate_thickness_nm": float(self.substrate_thickness_nm),
+            "resist_type": self.resist_type,
+            "resist_material_id": int(self.resist_material_id or 0),
+            "resist_diffusion_length_nm": float(getattr(self, "resist_diffusion_length_nm", 0.0) or 0.0),
+            "last_implant_species": self.last_implant_species,
+            "current_time_s": float(getattr(self, "current_time_s", 0.0) or 0.0),
+        }
+
+    def _ldk_restore(self, state: Dict[str, Any]) -> None:
+        shape = tuple(int(v) for v in state.get("grid_shape", self.grid_shape))
+        voxel = float(state.get("voxel_size_nm", self.voxel_size_nm))
+        if self.layered is None or tuple(self.grid_shape) != shape or abs(float(self.voxel_size_nm) - voxel) > 1e-12:
+            self.grid_shape = shape  # type: ignore[assignment]
+            self.voxel_size_nm = voxel
+            self.layered = LayeredDomainKernel(self.material_db, shape, voxel, log=self._log)
+        snap = state.get("layered")
+        if isinstance(snap, dict):
+            self.layered.restore(snap)
+        self.history = list(state.get("history", self.history) or [])
+        self.substrate_material = state.get("substrate_material", self.substrate_material)
+        self.substrate_thickness_nm = float(state.get("substrate_thickness_nm", self.substrate_thickness_nm))
+        self.resist_type = str(state.get("resist_type", self.resist_type) or "positive")
+        self.resist_material_id = int(state.get("resist_material_id", self.resist_material_id) or 0)
+        self.resist_diffusion_length_nm = float(state.get("resist_diffusion_length_nm", 0.0) or 0.0)
+        self.last_implant_species = state.get("last_implant_species")
+        self.current_time_s = float(state.get("current_time_s", 0.0) or 0.0)
+        self._ldk_sync_proxy()
+        try:
+            self._sync_log_sink_from_history(max_lines=2000)
+        except Exception:
+            pass
+
+    def _ldk_init_stack(self, stack: Sequence[Tuple[str, float]], *, emit_log: bool = True) -> None:
+        K = self.layered
+        items = [(int(self.material_db.id_for(name)), float(t)) for name, t in stack if float(t) > 0.0]
+        K.reset(items)
+        if items:
+            self.substrate_material = self.material_db.material(items[0][0]).name
+            self.substrate_thickness_nm = float(items[0][1])
+        self._ldk_sync_proxy()
+        if emit_log:
+            desc = " / ".join(f"{self.material_db.material(m).name} {t:.1f} nm" for m, t in items)
+            self._log(f"Initialized substrate (layered kernel {self.grid_shape[0]}x{self.grid_shape[1]}x{self.grid_shape[2]}): {desc}")
+
+    def _ldk_resist_params(self) -> Dict[str, float]:
+        """Resist model parameters (builtin DB, overridden by a custom PR model on _resist_state)."""
+        st = getattr(self, "_resist_state", None)
+        kind = str(getattr(self, "resist_type", "positive") or "positive").lower()
+        rp = RESIST_PARAMETER_DB.get(kind, RESIST_PARAMETER_DB["positive"])
+        src = st if isinstance(st, ResistChemistryState) else rp
+        out = {k: float(getattr(src, k)) for k in ("dill_A", "dill_B", "dill_C", "acid_yield", "base_power_mw", "mack_rmax_nm_s", "mack_rmin_nm_s", "mack_n", "mack_mth")}
+        try:
+            out["base_level"] = float(st.base_conc.flat[0]) if isinstance(st, ResistChemistryState) else float(rp.base_level)
+        except Exception:
+            out["base_level"] = float(rp.base_level)
+        return out
+
+    def _ldk_spin_resist(self, thickness_nm: float, resist_type: str, resist_material: Any, softbake_temp_c: float = 90.0, softbake_time_s: float = 60.0) -> None:
+        K = self.layered
+        mat_name = _resolve_material_name_any(self.material_db, resist_material) or "Photoresist"
+        try:
+            mat_id = int(self.material_db.id_for(mat_name))
+        except Exception:
+            mat_name, mat_id = "Photoresist", int(self.material_db.id_for("Photoresist"))
+        kind = str(resist_type or "positive").strip().lower()
+        kind = kind if kind in RESIST_PARAMETER_DB else "positive"
+        dx = float(self.voxel_size_nm)
+        # Same softbake shrink and leveling as the dense kernel (lengths in declared voxels).
+        target_nm = max(float(thickness_nm), dx * 0.5)
+        temp_factor = clamp((float(softbake_temp_c) - 90.0) / 70.0, 0.0, 1.5)
+        time_factor = clamp(float(softbake_time_s) / 90.0, 0.0, 2.5)
+        shrink = clamp(1.0 - 0.06 * temp_factor - 0.04 * math.log1p(time_factor), 0.7, 1.0)
+        final_nm = target_nm * shrink
+        nominal_layers = final_nm / max(dx, 1e-6)
+        planar_relax = clamp(0.15 + 0.35 * (1.0 - shrink), 0.05, 0.6)
+        viscosity = clamp(target_nm / 200.0, 0.2, 3.0)
+        sigma_nm = clamp(planar_relax * max(nominal_layers, 1.0) * viscosity, 0.0, 8.0) * dx
+        self.resist_material_id = mat_id
+        self.resist_type = kind
+        self.resist_diffusion_length_nm = clamp(20.0 + 40.0 * (1.0 - shrink) + 0.1 * final_nm, 10.0, 120.0)
+        rp = RESIST_PARAMETER_DB[kind]
+        one = np.ones((1, 1, 1), dtype=np.float32)
+        # Parameter holder only (1-voxel arrays): the SpinResistStep custom-PR branch edits it in place.
+        self._resist_state = ResistChemistryState(
+            pac_fraction=one.copy(), acid_conc=one * 0.0, base_conc=one * np.float32(rp.base_level),
+            polymer_fraction=one.copy() if kind == "positive" else one * 0.0, pag_fraction=one.copy(),
+            dill_A=rp.dill_A, dill_B=rp.dill_B, dill_C=rp.dill_C, acid_yield=rp.acid_yield, base_power_mw=rp.base_power_mw,
+            mack_rmax_nm_s=rp.mack_rmax_nm_s, mack_rmin_nm_s=rp.mack_rmin_nm_s, mack_n=rp.mack_n, mack_mth=rp.mack_mth, resist_kind=kind,
+        )
+        mean_t = K.spin_resist(final_nm, sigma_nm, kind, mat_id, self._ldk_resist_params())
+        self._ldk_sync_proxy()
+        self._log("Spin resist: material={} type={} final={:.1f} nm (shrink {:.1f}%), softbake {}°C/{:.0f}s [layered, mean {:.1f} nm]".format(
+            mat_name, kind, final_nm, (1.0 - shrink) * 100.0, softbake_temp_c, float(softbake_time_s), mean_t))
+
+    def _ldk_expose(self, pattern: str, cd: float, pitch: float, orient: float, wl: float, na: float, sigma: float, focus: float, dose: float, mask_override: Optional[np.ndarray], opc: Optional[Dict[str, Any]]) -> None:
+        K = self.layered
+        if mask_override is not None and tuple(mask_override.shape) != (K.nx, K.ny):
+            mask_override = resample_mask(mask_override, (K.nx, K.ny))
+        shim = _LdkLateralShim(self, K.nx, K.ny, K.nz, K.dx)
+        mask_density, aerial, wl, na, sigma, _kind = ProcessModel._exposure_aerial_image(
+            shim, pattern, cd, pitch, orient, wl, na, sigma, focus, mask_override=mask_override, opc=opc
+        )
+        if aerial.size and float(aerial.std()) < 0.02:
+            self._log("Exposure warning: aerial-image contrast is low (σ={:.3f}); pattern may be near/beyond optical cutoff. Consider increasing NA or pitch.".format(float(aerial.std())))
+        params = self._ldk_resist_params()
+        try:
+            rm = self.material_db.material(int(K.resist_mat or self.resist_material_id))
+            params["n_resist"] = float(getattr(rm, "refractive_index", 1.7) or 1.7)
+            params["opt_abs_um"] = float(getattr(rm, "absorb_coeff", 0.0) or 0.0)
+        except Exception:
+            pass
+        params["wavelength_nm"] = float(wl)
+        intensity = aerial.astype(np.float32) * np.float32(params["base_power_mw"])
+        resist_cols = K.thickness_of(K.resist_mat) > 0.0 if K.resist_mat > 0 else np.zeros((K.nx, K.ny), dtype=bool)
+        open_m = mask_density >= 0.5
+        ref = resist_cols & open_m
+        if not np.any(ref):
+            ref = resist_cols if np.any(resist_cols) else open_m
+        mean_i = float(intensity[ref].mean()) if np.any(ref) else float(intensity.mean())
+        t_exp = float(dose) / mean_i if (math.isfinite(mean_i) and mean_i > 1e-9) else 0.0
+        K.expose(intensity * np.float32(t_exp), params)
+        self._ldk_sync_proxy()
+        self._log("Exposure [layered] pattern={} λ={:.0f}nm NA={:.2f} σ={:.2f} dose={:.2f} mJ/cm² aerial contrast={:.3f}".format(
+            pattern if mask_override is None else "custom", wl, na, sigma, float(dose), float(aerial.std())))
+
+    def _ldk_peb(self, temperature_c: float, time_s: float, d0: float, ea: float, quench_rate: float = 0.0, deprotect_rate: float = 0.0) -> None:
+        K = self.layered
+        if K.latent_dose is None:
+            return
+        k_b = 8.617333262e-5
+        d_cm2 = float(d0) * math.exp(-float(ea) / max(k_b * (float(temperature_c) + 273.15), 1e-12))
+        d_eff = d_cm2 * 1e14
+        cols = K.thickness_of(K.resist_mat) > 0.0 if K.resist_mat > 0 else np.ones((K.nx, K.ny), dtype=bool)
+        stat = 0.0
+        if np.any(cols):
+            mx = float(K.latent_dose[cols].max())
+            if mx > 0.0:
+                stat = float(np.percentile(np.clip(K.latent_dose[cols] / mx, 0.0, 1.5), 80))
+        dl = float(getattr(self, "resist_diffusion_length_nm", 0.0) or 0.0)
+        if math.isfinite(dl) and dl > 0.0:
+            d_ref = 3.0e-3 * math.exp(-0.38 / (k_b * 383.15)) * 1e14
+            d_eff *= clamp((dl * dl) / (2.0 * 60.0) / max(d_ref, 1e-12), 1e-10, 1e2)
+        d_eff *= 1.0 + 0.4 * stat
+        sigma_nm = math.sqrt(max(2.0 * d_eff * float(time_s), 0.0))
+        K.post_exposure_bake(sigma_nm, float(time_s), float(quench_rate), float(deprotect_rate))
+        self._ldk_sync_proxy()
+        self._log("PEB {}°C/{:.1f}s → D={:.2e} cm²/s, acid diffusion length σ={:.1f} nm [layered]".format(temperature_c, float(time_s), d_cm2, sigma_nm))
+
+    def _ldk_develop(self, time_s: float, rate_nm_min: float, contrast: float, threshold: float) -> None:
+        K = self.layered
+        K.resist_params.update(self._ldk_resist_params())
+        st = K.develop(float(time_s), float(rate_nm_min), float(contrast), float(threshold))
+        self._ldk_sync_proxy()
+        self._last_step_stats = {"kernel": "layered", **{f"develop_{k}": v for k, v in st.items()}}
+        self._log("Develop resist {:.1f}s, Mack mean rate {:.1f} nm/min [layered] cleared area {:.1f}%".format(
+            float(time_s), st.get("mean_rate_nm_min", 0.0), 100.0 * st.get("cleared_frac", 0.0)))
+
+    def _ldk_deposit(self, material_name: str, thickness_nm: float, method: str, coverage: str, directionality: float, gap_fill_bias_nm: float, sticking: float, dopant_element: str, dopant_conc: float, seed_ids: Optional[Sequence[int]], seed_groups: Optional[Sequence[str]], seed_tags: Optional[Sequence[str]]) -> None:
+        K = self.layered
+        mat_id = int(self.material_db.id_for(material_name))
+        cov_key = str(coverage or "").strip().lower()
+        use_open = bool(cov_key.startswith("open") or ("open" in cov_key and "mask" in cov_key))
+        cov_mask = K.open_mask() if use_open else None
+        mk = str(method or "").strip().lower()
+        if mk not in {"ald", "cvd", "pvd", "electroplate", "epitaxy"}:
+            mk = "generic"
+        seed_mask = None
+        if mk == "epitaxy":
+            lut = np.zeros(self._ldk_nmat(), dtype=bool)
+            ids = {int(v) for v in (seed_ids or [])}
+            groups = {str(g).strip().lower() for g in (seed_groups or [])}
+            tags = {str(t).strip().lower() for t in (seed_tags or [])}
+            if not ids and not groups and not tags:
+                groups = {"semiconductor"}
+            for mid, mat in self.material_db.items():
+                if int(mid) in ids or str(mat.surface_group or "").lower() in groups or tags.intersection({str(t).lower() for t in (mat.tags or [])}):
+                    lut[int(mid)] = True
+            seed_mask = lut[np.clip(K.top_material(), 0, lut.size - 1)]
+        dop = {}
+        if dopant_element and float(dopant_conc or 0.0) > 0.0:
+            dop = {self._dopant_element_symbol(dopant_element): float(dopant_conc)}
+        stats = K.deposit(mat_id, float(thickness_nm), mk, cov_mask, directionality=float(directionality), gap_fill_bias_nm=float(gap_fill_bias_nm), sticking=float(sticking), dopants=dop, seed_mask=seed_mask)
+        self._ldk_sync_proxy()
+        self._last_step_stats = {"kernel": "layered", **{f"deposit_{k}": v for k, v in stats.items()}}
+        self._log("Deposition {} {:.1f} nm via {} [layered] mean added {:.2f} nm".format(material_name, float(thickness_nm), mk.upper(), float(stats.get("added_nm_mean", 0.0))))
+
+    def _ldk_etch(self, target_material: str, chemistry: str, time_s: float, bias_nm: float, override_rate_ang_min: float, selectivity_to_resist: float, sidewall_deg: float, co_sel: Optional[Dict[int, float]], neutral_flux_scale: float, passivation_rate: float, stop_on_material: Any, pressure_mtorr: float = 15.0, bias_voltage_v: float = 180.0) -> None:
+        """Dense-kernel etch physics on the layered stack.
+
+        Dry: ion/neutral flux model with ETCH_MATERIAL_DB yields at normal incidence, depth view
+        factor (ARDE), pattern-density microloading and passivation, in 6-24 micro-steps. Only the
+        target and co-etched materials are removed; resist loss follows the dense convention
+        (table rate / selectivity). Wet: table rate with isotropic undercut, or KOH/TMAH (100)
+        rate with 54.7° {111} sidewalls on Silicon.
+        """
+        K = self.layered
+        db = self.material_db
+        dx = float(self.voxel_size_nm)
+        mat_id = int(db.id_for(target_material))
+        primary = db.material(mat_id)
+        ck = str(chemistry or "").strip().lower()
+        resist_id = int(K.resist_mat or self.resist_material_id or 0)
+        sel = float(selectivity_to_resist or 0.0)
+        sel_ok = sel > 0.0 and math.isfinite(sel)
+
+        def table_rate(material: Any, key: str) -> Tuple[float, float]:
+            for k, v in (material.etch_rates_nm_min or {}).items():
+                if str(k).lower() == key:
+                    return float(v[0]), (float(v[1]) if len(v) > 1 else 1.0)
+            rates = material.etch_rates_nm_min or {}
+            if rates:
+                v = next(iter(rates.values()))
+                return float(v[0]), (float(v[1]) if len(v) > 1 else 1.0)
+            return 0.0, 1.0
+
+        if ck in WET_ANISOTROPIC_DB or ck in {"wet", "vhf", "hotphosphoric", "o2"}:
+            if ck == "o2":
+                if resist_id <= 0:
+                    return
+                r, lat = table_rate(db.material(resist_id), ck)
+                st = K.etch(resist_id, r / 60.0, float(time_s), {}, lateral_ratio=float(np.clip(lat, 0.05, 4.0)))
+                label = "O2 strip"
+            elif ck in WET_ANISOTROPIC_DB and primary.name == "Silicon":
+                r = float(WET_ANISOTROPIC_DB[ck].get("100", 0.0))
+                r111 = float(WET_ANISOTROPIC_DB[ck].get("111", 0.0))
+                st = K.etch(mat_id, r / 60.0, float(time_s), {}, sidewall_deg=54.74, lateral_ratio=r111 / max(r, 1e-9))
+                label = f"Anisotropic wet ({ck.upper()})"
+            else:
+                r, lat = table_rate(primary, ck)
+                st = K.etch(mat_id, r / 60.0, float(time_s), {}, lateral_ratio=float(np.clip(lat, 0.05, 4.0)))
+                label = "Wet isotropic"
+            mean_rm = st.get("target_removed_nm_mean", 0.0) / max(st.get("etched_area_frac", 0.0), 1e-9) if st.get("etched_area_frac", 0.0) > 0 else 0.0
+            if ck != "o2" and sel_ok and mean_rm > 0.0 and resist_id > 0:
+                st["resist_loss_nm_mean"] = K.erode_resist(mean_rm / max(sel, 1e-3))
+        else:
+            targets: Dict[int, float] = {mat_id: 1.0}
+            for oid, ratio in (co_sel or {}).items():
+                try:
+                    rv = float(ratio)
+                except (TypeError, ValueError):
+                    continue
+                if rv > 0.0:
+                    targets[int(oid)] = rv
+            stop_id = _resolve_material_id_any(db, stop_on_material) if stop_on_material else None
+            if stop_id is not None and int(stop_id) > 0 and int(stop_id) != mat_id:
+                targets.pop(int(stop_id), None)
+            mfp = float(np.clip(5.0e4 / max(float(pressure_mtorr), 1.0), 40.0, 2.5e4))
+            ion = 1.2e16 * (max(float(bias_voltage_v), 40.0) / 100.0) ** 0.6
+            nf = float(neutral_flux_scale) * 4.5e16
+            first = next(iter(ETCH_MATERIAL_DB.values()))
+
+            def coeffs(mid: int) -> Tuple[float, float]:
+                prm = ETCH_MATERIAL_DB.get(db.material(mid).name, ETCH_MATERIAL_DB.get(primary.name, first))
+                thr = float(prm["sputter_threshold_ev"])
+                e_mean = max(float(bias_voltage_v) * 0.8, thr + 10.0)
+                y_sp = float(prm["sputter_alpha"]) * max(0.0, math.sqrt(e_mean) - math.sqrt(thr)) * 0.25  # normal incidence
+                n_at = float(prm["atomic_density_cm3"])
+                return (ion * y_sp + float(prm["chemical_yield"]) * nf) / n_at * 1e7, ion * float(prm["ion_assist_yield"]) / n_at * 1e7
+
+            def plasma_rate(mid: int, vf: Any) -> Any:
+                a, b = coeffs(mid)
+                cov = nf * vf / (nf * vf + 8.0e15)
+                return vf * (a + b * cov)
+
+            override = (float(override_rate_ang_min) / 10.0) / 60.0 if override_rate_ang_min and float(override_rate_ang_min) > 0.0 else 0.0
+            r_t1 = override if override > 0.0 else float(plasma_rate(mat_id, 1.0))
+            rel = {int(m): float(plasma_rate(int(m), 1.0)) * float(r) / max(r_t1, 1e-12) for m, r in targets.items() if int(m) != mat_id}
+            micro_len = clamp(650.0 + 28.0 * float(pressure_mtorr), 220.0, 2600.0)
+            sig = float(np.clip(micro_len / max(dx * 2.355, 1e-6), 0.5, 160.0))
+            dens = np.clip(_fast_gaussian_filter(K.open_mask().astype(np.float32), sig, mode="nearest"), 0.0, 1.0)
+            micro = np.clip(1.15 - 0.35 * dens, 0.6, 1.25).astype(np.float32)
+            p_rate = float(max(passivation_rate, 0.0))
+
+            def rate_map(kern: "LayeredDomainKernel") -> np.ndarray:
+                h = kern.surface()
+                om = kern.open_mask()
+                h_ref = float(h[om].max()) if np.any(om) else float(h.max())
+                vf = np.exp(-np.clip(h_ref - h, 0.0, None) / np.float32(mfp)).astype(np.float32)
+                r = np.full_like(vf, np.float32(override)) if override > 0.0 else plasma_rate(mat_id, vf).astype(np.float32)
+                r = r * micro
+                if p_rate > 0.0:
+                    r = r * np.exp(-np.float32(p_rate) * (np.float32(1.0) - vf))
+                return r
+
+            target_dt = clamp(float(time_s) / 12.0, 0.8, 3.0)
+            n_steps = int(np.clip(math.ceil(float(time_s) / max(target_dt, 1e-9)), 6, 24))
+            st = K.etch(mat_id, r_t1, float(time_s), rel, sidewall_deg=float(sidewall_deg), bias_nm=float(bias_nm), steps=n_steps, rate_map_fn=rate_map)
+            if sel_ok and resist_id > 0:
+                base = float((primary.etch_rates_nm_min or {}).get(chemistry, (0.0, 0.0))[0])
+                if base <= 0.0:
+                    base = 600.0 * st.get("target_removed_nm_mean", 0.0) / max(float(time_s), 1e-6)
+                loss = (base / max(sel, 1e-3)) * (float(time_s) / 60.0)
+                if loss > 0.0:
+                    st["resist_loss_nm_mean"] = K.erode_resist(loss)
+            label = f"Advanced dry etch via {chemistry} @{float(pressure_mtorr):.0f} mTorr/{float(bias_voltage_v):.0f} V"
+        self._ldk_sync_proxy()
+        self._last_step_stats = {"kernel": "layered", **{f"etch_{k}": v for k, v in st.items()}}
+        self._log("{} {} {:.1f}s [layered] target removal {:.1f} nm mean, etched area {:.1f}%".format(
+            label, target_material, float(time_s), st.get("target_removed_nm_mean", 0.0), 100.0 * st.get("etched_area_frac", 0.0)))
+
+    def _ldk_parse_selectivity(self, spec: Any) -> Dict[int, float]:
+        out: Dict[int, float] = {}
+        if isinstance(spec, str):
+            return parse_selectivity(spec, self.material_db) if spec.strip() else {}
+        items: List[Tuple[Any, Any]] = []
+        if isinstance(spec, dict):
+            items = list(spec.items())
+        elif isinstance(spec, (list, tuple)):
+            for it in spec:
+                if isinstance(it, dict):
+                    items.append((it.get("material", it.get("name", "")), it.get("ratio", it.get("value", 1.0))))
+                elif isinstance(it, (list, tuple)) and len(it) >= 2:
+                    items.append((it[0], it[1]))
+        for k, v in items:
+            try:
+                ratio = float(v)
+                mid = int(k) if isinstance(k, (int, np.integer)) else int(self.material_db.id_for(str(k)))
+            except Exception:
+                continue
+            if math.isfinite(ratio) and ratio >= 0.0:
+                out[mid] = ratio
+        return out
+
+    def _ldk_cmp(self, target_height_nm: float, pressure_psi: float, time_s: float, preston: float, selectivity_spec: Any) -> None:
+        n = self._ldk_nmat()
+        sel = self._ldk_parse_selectivity(selectivity_spec)
+        rel = np.zeros(n, dtype=np.float32) if sel else np.ones(n, dtype=np.float32)
+        for mid, r in sel.items():
+            if 0 <= mid < n:
+                rel[mid] = r
+        rel[0] = 0.0
+        chem = np.ones(n, dtype=np.float32)
+        for mid, mat in self.material_db.items():
+            g = mat.surface_group or "Other"
+            chem[int(mid)] = {"Metal": 1.18, "Dielectric": 0.9, "Semiconductor": 1.05}.get(g, 1.0)
+        stats = self.layered.cmp(float(target_height_nm), float(pressure_psi), float(time_s), float(preston), rel, chem)
+        self._ldk_sync_proxy()
+        self._last_step_stats = {"kernel": "layered", **{f"cmp_{k}": v for k, v in stats.items()}}
+        self._log("CMP to {:.0f} nm [layered] mean removal {:.1f} nm".format(float(target_height_nm), stats.get("removed_nm_mean", 0.0)))
+
+    def _ldk_implant(self, species: str, dose_cm2: float, energy_kev: float, tilt_deg: float, method: str, bias_voltage_v: float) -> None:
+        sp = _species_params(species)
+        sym = _canonical_species_symbol(species)
+        n = self._ldk_nmat()
+        inv = np.zeros(n, dtype=np.float32)
+        for mid, mat in self.material_db.items():
+            if 0 < int(mid) < n:
+                dens = float(np.clip(max(float(mat.density), 0.05), 0.2, 25.0))
+                z2 = float(np.clip(max(float(_target_params(mat)["atomic_number"]), 1.0), 1.0, 80.0))
+                inv[int(mid)] = 1.0 / max((2.33 / dens) ** 0.7 * (14.0 / z2) ** 0.3, 1e-9)
+        plasma = str(method or "").strip().lower() == "plasma"
+        energy = float(energy_kev) + (abs(float(bias_voltage_v)) * 0.35 if plasma else 0.0)
+        act = {"B": 0.15, "BF2": 0.12, "P": 0.08, "AS": 0.04, "SB": 0.03, "GA": 0.06, "IN": 0.06, "AL": 0.06}.get(sym, 0.0)
+        alpha = float(_builtin_anneal_diffusivity_table().get(sym, {}).get("alpha_I", 0.3))
+        stats = self.layered.implant(
+            sym, self._dopant_element_symbol(species), float(dose_cm2), energy, float(tilt_deg),
+            mass_amu=float(sp.get("mass_amu", 40.0)), stopping_pref=float(sp.get("stopping_prefactor", 1.0)),
+            inv_range_scale_lut=inv, semi_lut=self._ldk_semi_lut(), plasma=plasma, activation_fraction=act, damage_alpha=alpha,
+        )
+        self.last_implant_species = species
+        self._ldk_sync_proxy()
+        self._last_step_stats = {"kernel": "layered", **{f"implant_{k}": v for k, v in stats.items()}}
+        self._log("Implant {} {:.2e} cm^-2 {:.1f} keV [layered] Rp(Si)≈{:.1f} nm ΔRp≈{:.1f} nm, {} column classes".format(species, float(dose_cm2), energy, stats.get("rp_si_nm", 0.0), stats.get("drp_si_nm", 0.0), int(stats.get("classes", 0))))
+
+    def _ldk_anneal(self, temperature_c: float, time_s: float, ambient: str, ramp_rate_c_s: float) -> None:
+        ramp_time = float(temperature_c) / max(ramp_rate_c_s if ramp_rate_c_s > 0 else 1.0, 1e-3)
+        t_eff = float(time_s + 0.5 * ramp_time)
+        amb = str(ambient or "").strip().lower()
+        if amb in {"o2", "h2o", "dryox", "steam"}:
+            self._ldk_surface_reaction("Oxidation", "Silicon + Polysilicon", "Wet O2" if amb in {"h2o", "steam"} else "Dry O2", temperature_c, time_s, "Full wafer", 0.0, sync=False)
+        table = dict(_builtin_anneal_diffusivity_table())
+        over = getattr(self, "anneal_diffusivity_table", None)
+        if isinstance(over, dict):
+            for k, v in over.items():
+                if isinstance(v, dict):
+                    key = _canonical_species_symbol(k)
+                    table[key] = {**table.get(key, {}), **v}
+        n = self._ldk_nmat()
+        scale = np.ones(n, dtype=np.float32)
+        for mid, mat in self.material_db.items():
+            if 0 < int(mid) < n:
+                scale[int(mid)] = float(np.clip(_LDK_DIFF_SCALE.get(mat.name, 1.0), 1e-7, 25.0))
+        scale[0] = 0.0
+        stats = self.layered.anneal(float(temperature_c), t_eff, table, scale)
+        self._ldk_sync_proxy()
+        self._last_step_stats = {"kernel": "layered", **{f"anneal_{k}": v for k, v in stats.items()}}
+        self._log("Anneal {}°C for {:.1f}s (ambient={}) [layered] {} dopant components, max √(2Dt)≈{:.1f} nm".format(temperature_c, float(time_s), ambient, int(stats.get("components", 0)), math.sqrt(2.0 * stats.get("dt_si_nm2_max", 0.0))))
+
+    def _ldk_surface_reaction(self, reaction: str, target: str, ambient: str, temperature_c: float, time_s: float, coverage: str, target_thickness_nm: float = 0.0, *, sync: bool = True) -> None:
+        K = self.layered
+        rk = str(reaction or "").strip().lower()
+        if "oxyn" in rk or "sion" in rk:
+            product, n_si, m_p = "SiON", 2.0, 100.18
+        elif "nitr" in rk:
+            product, n_si, m_p = "Silicon Nitride", 3.0, 140.28
+        else:
+            product, n_si, m_p = "Silicon Dioxide", 1.0, 60.08
+        try:
+            pid = int(self.material_db.id_for(product))
+        except Exception:
+            self._log(f"Surface reaction: missing product material '{product}' [layered]")
+            return
+        tk = str(target or "").strip().lower()
+        if ("all" in tk and "si" in tk) or "si-based" in tk:
+            names = ["Silicon", "Polysilicon", "SiGe"]
+        elif "silicon" in tk and "poly" in tk:
+            names = ["Silicon", "Polysilicon"]
+        elif "sige" in tk:
+            names = ["SiGe"]
+        elif "poly" in tk:
+            names = ["Polysilicon"]
+        else:
+            names = ["Silicon"]
+        targets: Set[int] = set()
+        for nm in names:
+            try:
+                targets.add(int(self.material_db.id_for(nm)))
+            except Exception:
+                continue
+        if not targets:
+            return
+        base = self.material_db.material(next(iter(targets)))
+        rho_p = float(self.material_db.material(pid).density or 2.2)
+        ratio = float(np.clip(n_si * (rho_p / max(float(base.density or 2.33), 0.1)) * (28.09 / m_p), 0.02, 4.0))
+        k_b = 8.617333262e-5
+        kt = k_b * (float(temperature_c) + 273.15)
+        amb = str(ambient or "").strip().lower()
+        wet = any(w in amb for w in ("wet", "h2o", "steam"))
+        t_h = float(time_s) / 3600.0
+        tgt = float(target_thickness_nm or 0.0)
+        if product == "Silicon Dioxide":
+            # Deal-Grove (100) Si, textbook coefficients; B in um^2/h, B/A in um/h.
+            if wet:
+                B, BA = 386.0 * math.exp(-0.78 / kt), 1.63e8 * math.exp(-2.05 / kt)
+            else:
+                B, BA = 772.0 * math.exp(-1.23 / kt), 3.71e6 * math.exp(-2.00 / kt)
+            A = B / max(BA, 1e-30)
+
+            def grow(x0_nm: np.ndarray) -> np.ndarray:
+                if tgt > 0.0:
+                    return np.clip(np.float32(tgt) - x0_nm, 0.0, None).astype(np.float32)
+                x0 = x0_nm.astype(np.float64) * 1e-3
+                tau = (x0 * x0 + A * x0) / max(B, 1e-30)
+                x = 0.5 * (-A + np.sqrt(A * A + 4.0 * B * (t_h + tau)))
+                return np.clip((x - x0) * 1e3, 0.0, None).astype(np.float32)
+        else:
+            # Thermal nitridation is self-limiting (proxy: ~3 nm saturation at 1000 C).
+            x_lim = 3.0 * math.exp(-0.5 * (1.0 / kt - 1.0 / (k_b * 1273.15)) * k_b * 10.0)
+
+            def grow(x0_nm: np.ndarray) -> np.ndarray:
+                if tgt > 0.0:
+                    return np.clip(np.float32(tgt) - x0_nm, 0.0, None).astype(np.float32)
+                final = x_lim * (1.0 - math.exp(-float(time_s) / 60.0))
+                return np.clip(np.float32(final) - x0_nm, 0.0, None).astype(np.float32)
+
+        cov_key = str(coverage or "").strip().lower()
+        cov = K.open_mask() if ("open" in cov_key) else None
+        # Lateral oxidant diffusion under mask edges (bird's beak): decay length ~ half the free growth.
+        bb_len = 0.5 * float(grow(np.zeros((1, 1), dtype=np.float32)).max()) if product == "Silicon Dioxide" else 0.0
+        stats = K.surface_reaction(targets, pid, ratio, grow, cov, birds_beak_nm=bb_len)
+        if sync:
+            self._ldk_sync_proxy()
+        self._last_step_stats = {"kernel": "layered", **{f"reaction_{k}": v for k, v in stats.items()}}
+        self._log("{} ({}) {:.0f}°C {:.0f}s [layered] grown {} mean {:.2f} nm (consumption ratio {:.2f})".format(reaction, ambient, float(temperature_c), float(time_s), product, stats.get("grown_nm_mean", 0.0), ratio))
+
+    def _ldk_cross_section(self, axis: str, index: int) -> np.ndarray:
+        """Material slice sampled from the layers at a uniform pitch (at most 2048 px per axis).
+
+        `index` is in model.grid coordinates (the proxy), as consumers size their sliders from
+        model.grid.shape; it is mapped to the proxy sample position on the declared grid. Lateral
+        and vertical pixels share one pitch, stored in `_ldk_section_pitch_nm`.
+        """
+        K = self.layered
+        f = max(int(K.proxy_factor()), 1)
+        ax = str(axis).strip().lower()
+        cap = 2048
+        if ax == "z":
+            i = int(clamp(index, 0, int(self.grid.shape[2]) - 1))
+            step = max(1, int(math.ceil(max(K.nx, K.ny) / float(cap))))
+            z = np.float32((float(i) + 0.5) * float(f) * K.dx)
+            img = np.zeros((len(range(0, K.nx, step)), len(range(0, K.ny, step))), dtype=np.uint16)
+            acc = np.zeros(img.shape, dtype=np.float32)
+            for li, L in enumerate(K.layers):
+                t = K.thk(li)[::step, ::step]
+                img[(acc <= z) & (z < acc + t)] = np.uint16(L.mat)
+                acc = acc + t
+        else:
+            n_lat = K.ny if ax == "x" else K.nx
+            n_full = K.nx if ax == "x" else K.ny
+            i = int(clamp(index, 0, int(self.grid.shape[0 if ax == "x" else 1]) - 1))
+            j = int(min(i * f + f // 2, n_full - 1))
+            step = max(1, int(math.ceil(max(n_lat, K.nz) / float(cap))))
+            nz_o = max(1, int(math.ceil(K.nz / float(step))))
+            zc = ((np.arange(nz_o, dtype=np.float32) + np.float32(0.5)) * np.float32(K.z_max_nm / nz_o)).astype(np.float32)
+            lat = np.arange(0, n_lat, step, dtype=np.int64)
+            one = np.array([j], dtype=np.int64)
+            if ax == "x":
+                mat, _ = K.material_volume(one, lat, zc)
+                img = mat[0]
+            else:
+                mat, _ = K.material_volume(lat, one, zc)
+                img = mat[:, 0, :]
+            img = np.ascontiguousarray(img.T)  # (z, lateral), same orientation as the dense get_cross_section
+        self._ldk_section_pitch_nm = float(K.dx) * float(step)
+        return img
+
+    def _ldk_doping_slice(self, axis: str, index: int) -> np.ndarray:
+        """Doping slice from the proxy (index in model.grid coordinates)."""
+        return ProcessModel.get_doping_slice(self._ldk_proxy, axis, index)
+
+    def _ldk_set_top_layer_doping(self, material_id: int, spec: str) -> None:
+        """In-situ doping of the just-grown epitaxial layer, e.g. "B:1e19, Ge:0"."""
+        K = self.layered
+        if not K.layers or K.layers[-1].mat != int(material_id):
+            return
+        dop: Dict[str, float] = {}
+        for tok in str(spec or "").replace(";", ",").split(","):
+            if ":" not in tok:
+                continue
+            sp, val = tok.split(":", 1)
+            try:
+                conc = float(val.strip())
+            except Exception:
+                continue
+            if conc > 0.0 and sp.strip():
+                dop[self._dopant_element_symbol(sp.strip())] = conc
+        if dop:
+            K.layers[-1].dopants = {**K.layers[-1].dopants, **dop}
+            K._touch()
+            self._ldk_sync_proxy()
+            self._log("In-situ doping [layered] " + ", ".join(f"{k}={v:.2e} cm^-3" for k, v in dop.items()))
+
+
+class _LdkShape:
+    __slots__ = ("shape",)
+
+    def __init__(self, shape: Tuple[int, int, int]) -> None:
+        self.shape = shape
+
+
+class _LdkLateralShim:
+    """Lateral-only stand-in so the dense 2D optics code runs at full lateral resolution.
+
+    Only `grid.shape`, the voxel size and the optics caches are needed by those methods; no 3D
+    array is allocated.
+    """
+
+    def __init__(self, owner: "ProcessModel", nx: int, ny: int, nz: int, dx: float) -> None:
+        self.grid = _LdkShape((int(nx), int(ny), int(nz)))
+        self.voxel_size_nm = float(dx)
+        self._tcc_cache = owner._tcc_cache
+        self.parallel = owner.parallel
+        self.max_workers = owner.max_workers
+        self.resist_type = owner.resist_type
+        self.material_db = owner.material_db
+        self._log = owner._log
+
+
+for _ldk_name in (
+    "_exposure_aerial_image",
+    "_generate_mask_density",
+    "_hopkins_aerial_image",
+    "_hopkins_bandlimited",
+    "_hopkins_fast_len",
+    "_tcc_modes_on_freqs",
+    "_get_tcc_modes",
+    "_generate_source_samples",
+    "_apply_opc_bias",
+    "_estimate_cd_pitch",
+    "_binary_dilate",
+    "_binary_erode",
+):
+    if _ldk_name in ProcessModel.__dict__:
+        setattr(_LdkLateralShim, _ldk_name, ProcessModel.__dict__[_ldk_name])
+del _ldk_name
+
+# Per-material dopant diffusivity relative to crystalline Si (same values as ProcessModel.anneal).
+_LDK_DIFF_SCALE: Dict[str, float] = {
+    "Silicon": 1.0, "Polysilicon": 2.5, "SiGe": 1.35, "Germanium": 1.8, "GaAs": 0.35, "InGaAs": 0.35,
+    "InP": 0.25, "GaN": 0.08, "SiC": 0.08, "Silicon Dioxide": 2.0e-3, "SiON": 1.5e-3,
+    "Silicon Nitride": 6.0e-4, "HfO2": 2.5e-4, "Al2O3": 2.5e-4, "ZrO2": 2.5e-4, "TiO2": 2.0e-4,
+    "SiCOH": 8.0e-4, "BPSG": 3.0e-3, "PSG": 3.0e-3, "SOD": 2.0e-3, "TiN": 2.0e-6, "TaN": 2.0e-6,
+    "Tungsten": 1.0e-6, "Copper": 1.0e-6, "Aluminum": 1.0e-6, "Cobalt": 1.0e-6, "Ruthenium": 1.0e-6,
+    "Nickel": 1.0e-6, "CoSi2": 1.0e-6, "NiSi": 1.0e-6, "Carbon": 5.0e-6, "Photoresist": 1.0e-6,
+    "Polyimide": 1.0e-6,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -18099,7 +20594,13 @@ class InitializeWaferStep(ProcessStep):
             dev_nm = 0.0
         if box_nm <= 0.0 and dev_nm <= 0.0:
             wafer_type = "Bulk"
-        if wafer_type == "SOI":
+        if wafer_type == "SOI" and getattr(model, "layered", None) is not None:
+            box_name = _resolve_material_name_any(model.material_db, self.params.get("box_material")) or "Silicon Dioxide"
+            dev_name = _resolve_material_name_any(model.material_db, self.params.get("device_material")) or "Silicon"
+            handle_nm = max(total_nm - max(box_nm, 0.0) - max(dev_nm, 0.0), voxel_nm)
+            model._ldk_init_stack([(handle_name, handle_nm), (box_name, max(box_nm, 0.0)), (dev_name, max(dev_nm, 0.0))])
+            mat_name = f"SOI: {handle_name}/{box_name}/{dev_name}"
+        elif wafer_type == "SOI":
             box_name = _resolve_material_name_any(model.material_db, self.params.get("box_material")) or "Silicon Dioxide"
             dev_name = _resolve_material_name_any(model.material_db, self.params.get("device_material")) or "Silicon"
             # Interpret thickness_nm as the total stack thickness (handle+BOX+device).
@@ -18382,13 +20883,13 @@ class ExposureStep(ProcessStep):
         mode = self.params.get("mask_mode", "Procedural")
         if mode in {"Custom", "Designer", "Image"}:
             if getattr(self, "custom_mask", None) is not None:
-                mask_override = resample_mask(self.custom_mask, model.open_mask.shape)
+                mask_override = resample_mask(self.custom_mask, model.lateral_shape())
             elif getattr(self, "image_mask", None) is not None:
-                mask_override = resample_mask(self.image_mask, model.open_mask.shape)
+                mask_override = resample_mask(self.image_mask, model.lateral_shape())
             elif self.params.get("mask_file"):
                 try:
                     self.image_mask = load_mask_from_file(self.params["mask_file"])
-                    mask_override = resample_mask(self.image_mask, model.open_mask.shape)
+                    mask_override = resample_mask(self.image_mask, model.lateral_shape())
                 except Exception:
                     mask_override = None
 
@@ -18721,6 +21222,12 @@ class SelectiveEpitaxyStep(ProcessStep):
     def _apply_in_situ_doping(self, model: ProcessModel, material_id: int, dopants: str) -> None:
         entries = [token.strip() for token in dopants.split(",") if token.strip()]
         lattice_species: Optional[str] = None
+        if getattr(model, "layered", None) is not None:
+            model._ldk_set_top_layer_doping(int(material_id), dopants)
+            first = next((e.split(":", 1)[0].strip().upper() for e in entries if ":" in e), None)
+            if first:
+                model.last_implant_species = first
+            return
         try:
             model._ensure_doping_field()
         except Exception:
@@ -21146,6 +23653,10 @@ def nprobe_geometric_analyzer(
 
     if not isinstance(model, ProcessModel):
         return {}
+    try:
+        model = model.view_model()  # layered kernel: dense proxy with a consistent pitch
+    except Exception:
+        pass
     grid = getattr(model, "grid", None)
     hm = getattr(model, "height_map", None)
     om = getattr(model, "open_mask", None)
@@ -23212,11 +25723,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.canvas_3d.set_named_orientation(self.orientation_combo.currentText())
         if mode == "Material Boxes":
             boxes = model.get_material_boxes()
-            self.canvas_3d.render_boxes(boxes, model.material_db.palette(), model.voxel_size_nm)
+            self.canvas_3d.render_boxes(boxes, model.material_db.palette(), float(getattr(model, "view_voxel_nm", model.voxel_size_nm)))
         elif mode == "Material Surfaces":
             material_filter = self.current_surface_material()
             surfaces = model.get_material_surfaces(material_filter=material_filter)
-            self.canvas_3d.render_surfaces(surfaces, model.material_db.palette(), model.grid.shape, model.voxel_size_nm)
+            self.canvas_3d.render_surfaces(surfaces, model.material_db.palette(), model.grid.shape, float(getattr(model, "view_voxel_nm", model.voxel_size_nm)))
         elif mode == "Smooth Solids":
             material_filter = self.current_surface_material()
             surfaces = model.get_smooth_surfaces(material_filter=material_filter)
@@ -23224,11 +25735,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 surfaces,
                 model.material_db.palette(),
                 model.grid.shape,
-                model.voxel_size_nm,
+                float(getattr(model, "view_voxel_nm", model.voxel_size_nm)),
             )
         else:
             height_nm, colors = model.get_surface_render()
-            self.canvas_3d.render_surface(height_nm, colors, model.voxel_size_nm)
+            self.canvas_3d.render_surface(height_nm, colors, float(getattr(model, "view_voxel_nm", model.voxel_size_nm)))
 
     def update_cross_section_view(self, model: ProcessModel) -> None:
         axis = str(self.cross_axis_combo.currentText() or "Z").strip().upper() or "Z"
@@ -25208,7 +27719,7 @@ class SimulatorController:
             "version": int(_RECIPE_JSON_VERSION),
             "name": name,
             "exported_at": _webui_timestamp(),
-            "domain": {"grid_shape": [int(v) for v in self.model.grid.shape], "voxel_size_nm": float(self.model.voxel_size_nm), "threads": int(self.model.max_workers)},
+            "domain": {"grid_shape": [int(v) for v in self.model.grid_shape], "voxel_size_nm": float(self.model.voxel_size_nm), "threads": int(self.model.max_workers)},
             # Keep older Desktop exports readable (expect `steps`), while newer builds may use `steps_full`.
             "steps": step_blobs,
             "steps_full": step_blobs,
@@ -31255,8 +33766,13 @@ def _webui_material_list(material_db: MaterialDatabase) -> List[Dict[str, Any]]:
 
 def _webui_model_summary(model: ProcessModel) -> Dict[str, Any]:
     return {
-        "grid_shape": [int(v) for v in model.grid.shape],
-        "voxel_size_nm": float(model.voxel_size_nm),
+        # grid_shape/voxel_size_nm describe the rendered grid (the proxy in layered mode);
+        # domain_* is the declared simulation domain used for configuration.
+        "grid_shape": [int(v) for v in np.shape(model.grid)],
+        "voxel_size_nm": float(getattr(model, "view_voxel_nm", model.voxel_size_nm)),
+        "domain_grid_shape": [int(v) for v in model.grid_shape],
+        "domain_voxel_size_nm": float(model.voxel_size_nm),
+        "kernel": model.kernel_info() if hasattr(model, "kernel_info") else {"kernel": "dense"},
         "threads": int(model.max_workers),
         "substrate_material": str(model.substrate_material),
         "substrate_thickness_nm": float(model.substrate_thickness_nm),
@@ -31282,6 +33798,13 @@ def _webui_session_paths(root: Path) -> Dict[str, Path]:
         # Worker appends to this file on every `model._log(...)` so the HTTP server can
         # serve log tails without contacting the (potentially busy) worker process.
         "live_log": root / "live.log",
+        # Live 3D preview published by the worker during long RPCs (served from disk).
+        "live_preview": root / "live_preview.json",
+        "live_frame": root / "live_frame.bin",
+        # Touched by each /api/live/preview poll; the worker publishes only while it is fresh.
+        "live_watch": root / "live_watch.flag",
+        # Presence of this file asks the running native agent task to stop.
+        "agent_cancel": root / "agent_cancel.flag",
     }
 
 
@@ -35118,6 +37641,980 @@ def _mask_prompt_fusion_to_spec(
     return spec_out, str(rationale), debug
 
 
+
+# ---------------------------------------------------------------------------
+# Native tool-call agent kernel (core ported from the Clouds_Coder agent loop)
+# ---------------------------------------------------------------------------
+# UI-independent pieces: an OpenAI/Ollama-compatible chat client with native tool calls,
+# provider-compatibility fallbacks and retries; argument repair for truncated or
+# concatenated JSON; a todo list; and the agent loop itself (tool dispatch, no-tool
+# recovery, loop detection, forced convergence, context compaction, cancellation).
+# The WebUI worker supplies the tool registry (recipe, mask, run, metrology tools).
+
+TAK_RETRY_STATUSES = {408, 409, 425, 429, 500, 502, 503, 504, 520, 522, 524, 529}
+
+
+class TakLLMError(RuntimeError):
+    def __init__(self, message: str, *, status: int = 0, body: str = "", retryable: bool = False, retry_after: Optional[float] = None) -> None:
+        super().__init__(message)
+        self.status = int(status or 0)
+        self.body = str(body or "")
+        self.retryable = bool(retryable)
+        self.retry_after = retry_after
+
+
+class TakCancelled(RuntimeError):
+    """Raised when the user cancels a running agent task."""
+
+
+def tak_complete_chat_endpoint(url: str, provider: str = "openai") -> str:
+    """Turn a provider base URL into its chat endpoint (idempotent)."""
+    s = str(url or "").strip()
+    if not s:
+        return ""
+    prov = str(provider or "").strip().lower()
+    low = s.lower().rstrip("/")
+    if prov == "ollama":
+        if low.endswith("/api/chat"):
+            return s
+        if low.endswith("/api"):
+            return s.rstrip("/") + "/chat"
+        return s.rstrip("/") + "/api/chat"
+    if prov == "custom":
+        return s
+    if low.endswith("/chat/completions"):
+        return s
+    if re.search(r"/v\d+[a-z0-9]*$", low):
+        return s.rstrip("/") + "/chat/completions"
+    return s.rstrip("/") + "/v1/chat/completions"
+
+
+def tak_repair_truncated_json_object(raw: Any) -> str:
+    """Close strings/brackets of a truncated JSON object (Clouds_Coder repair_truncated_json_object)."""
+    src = str(raw or "").strip()
+    if not src:
+        return ""
+    fenced = re.search(r"```(?:json)?\s*([\s\S]*?)```", src, re.IGNORECASE)
+    if fenced:
+        src = str(fenced.group(1) or "").strip()
+    first = src.find("{")
+    if first > 0:
+        src = src[first:]
+    src = src.strip()
+    if not src:
+        return ""
+    if src.endswith(":"):
+        src += " null"
+    src = re.sub(r",\s*$", "", src)
+    stack: List[str] = []
+    in_string = False
+    escaped = False
+    for ch in src:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch == "}" and stack and stack[-1] == "{":
+            stack.pop()
+        elif ch == "]" and stack and stack[-1] == "[":
+            stack.pop()
+    if in_string:
+        src += '"'
+    src = re.sub(r",\s*$", "", src)
+    while stack:
+        src += "}" if stack.pop() == "{" else "]"
+    return re.sub(r",(\s*[}\]])", r"\1", src).strip()
+
+
+def tak_scan_top_level_json_objects(text: str) -> List[str]:
+    """Every top-level {...} substring that decodes to an object (cumulative stream chunks)."""
+    out: List[str] = []
+    src = str(text or "")
+    dec = json.JSONDecoder()
+    i, n = 0, len(src)
+    while i < n:
+        if src[i] != "{":
+            i += 1
+            continue
+        try:
+            obj, end = dec.raw_decode(src, i)
+        except Exception:
+            i += 1
+            continue
+        if isinstance(obj, dict) and end > i:
+            out.append(src[i:end])
+            i = end
+        else:
+            i = max(end, i + 1)
+    return out
+
+
+def tak_parse_tool_arguments(raw: Any) -> Tuple[Dict[str, Any], str]:
+    """Parse tool-call arguments; returns (args, problem). `problem` is empty on a clean parse."""
+    if isinstance(raw, dict):
+        return raw, ""
+    if raw is None:
+        return {}, ""
+    if not isinstance(raw, str):
+        return {}, f"unsupported arguments type {type(raw).__name__}"
+    text = raw.strip()
+    if not text:
+        return {}, ""
+    try:
+        val = json.loads(text)
+        if isinstance(val, dict):
+            return val, ""
+        return {}, f"arguments JSON is {type(val).__name__}, expected an object"
+    except Exception as exc:
+        err = str(exc)
+    objs = tak_scan_top_level_json_objects(text)
+    if len(objs) >= 2:
+        # Cumulative snapshots concatenated by a non-strict gateway: the last one is complete.
+        try:
+            return json.loads(objs[-1]), ""
+        except Exception:
+            pass
+    repaired = tak_repair_truncated_json_object(text)
+    if repaired and repaired != text:
+        try:
+            val = json.loads(repaired)
+            if isinstance(val, dict):
+                return val, "arguments were truncated and auto-repaired; check that every field is complete"
+        except Exception:
+            pass
+    return {}, f"arguments JSON parse failed: {err}; raw={text[:240]!r}"
+
+
+def tak_tool_def(name: str, description: str, properties: Dict[str, Any], required: Optional[List[str]] = None) -> Dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": list(required or [])},
+        },
+    }
+
+
+class TakToolRegistry:
+    """Name -> (OpenAI tool spec, handler). Handlers take a dict and return a JSON-able dict."""
+
+    def __init__(self) -> None:
+        self.tools: Dict[str, Dict[str, Any]] = {}
+        self.aliases: Dict[str, str] = {}
+
+    def register(
+        self,
+        name: str,
+        description: str,
+        properties: Dict[str, Any],
+        required: Optional[List[str]],
+        handler: Callable[[Dict[str, Any]], Any],
+        *,
+        mutating: bool = False,
+        aliases: Iterable[str] = (),
+    ) -> None:
+        self.tools[name] = {
+            "spec": tak_tool_def(name, description, properties, required),
+            "handler": handler,
+            "mutating": bool(mutating),
+        }
+        for al in aliases:
+            self.aliases[re.sub(r"[^a-z0-9]+", "", str(al).lower())] = name
+
+    def names(self) -> List[str]:
+        return list(self.tools.keys())
+
+    def specs(self) -> List[Dict[str, Any]]:
+        return [t["spec"] for t in self.tools.values()]
+
+    def is_mutating(self, name: str) -> bool:
+        t = self.tools.get(name)
+        return bool(t and t.get("mutating"))
+
+    def canonical(self, raw: Any) -> str:
+        """Clouds_Coder canonicalize_tool_name: exact, namespaced, punctuation-insensitive, alias."""
+        name = str(raw or "").strip()
+        if not name or name in self.tools:
+            return name
+        for sep in (".", ":", "/"):
+            if sep in name and name.rsplit(sep, 1)[-1] in self.tools:
+                return name.rsplit(sep, 1)[-1]
+        key = re.sub(r"[^a-z0-9]+", "", name.lower())
+        for k in self.tools:
+            if re.sub(r"[^a-z0-9]+", "", k.lower()) == key:
+                return k
+        return self.aliases.get(key, name)
+
+    def call(self, name: str, args: Dict[str, Any]) -> Any:
+        return self.tools[name]["handler"](args)
+
+
+class TakTodoManager:
+    """Short plan the model keeps up to date (pending -> in_progress -> completed)."""
+
+    STATUSES = ("pending", "in_progress", "completed")
+
+    def __init__(self) -> None:
+        self.items: List[Dict[str, str]] = []
+
+    def update(self, items: Any) -> str:
+        if not isinstance(items, list):
+            raise ValueError("items must be an array of {content, status}")
+        rows: List[Dict[str, str]] = []
+        active = False
+        for it in items[:24]:
+            if isinstance(it, str):
+                it = {"content": it}
+            if not isinstance(it, dict):
+                continue
+            content = str(it.get("content") or it.get("text") or it.get("title") or it.get("task") or "").strip()
+            if not content:
+                continue
+            status = str(it.get("status") or "pending").strip().lower().replace("-", "_").replace(" ", "_")
+            if status in {"done", "complete", "finished"}:
+                status = "completed"
+            if status in {"active", "doing", "running", "inprogress"}:
+                status = "in_progress"
+            if status not in self.STATUSES:
+                status = "pending"
+            if status == "in_progress":
+                if active:
+                    status = "pending"
+                active = True
+            rows.append({"id": str(it.get("id") or len(rows) + 1), "content": content[:200], "status": status})
+        self.items = rows
+        return self.render()
+
+    def open_items(self) -> List[Dict[str, str]]:
+        return [it for it in self.items if it.get("status") != "completed"]
+
+    def render(self) -> str:
+        if not self.items:
+            return "(no todo items)"
+        mark = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]"}
+        return "\n".join(f"{mark.get(it['status'], '[ ]')} {it['id']}. {it['content']}" for it in self.items)
+
+
+def _tak_strip_think(text: str) -> Tuple[str, str]:
+    """Split inline <think>...</think> blocks from visible content."""
+    s = str(text or "")
+    thinks = re.findall(r"<think(?:ing)?>([\s\S]*?)</think(?:ing)?>", s, flags=re.I)
+    s = re.sub(r"<think(?:ing)?>[\s\S]*?</think(?:ing)?>", "", s, flags=re.I)
+    m = re.search(r"<think(?:ing)?>", s, flags=re.I)
+    if m:  # unterminated block: everything after it is reasoning
+        thinks.append(s[m.end():])
+        s = s[: m.start()]
+    return s.strip(), "\n".join(t.strip() for t in thinks if t.strip())
+
+
+_TAK_TEXT_CALL_RE = re.compile(r"<tool_call>\s*([\s\S]*?)\s*</tool_call>", re.I)
+
+
+class TcadToolCallClient:
+    """Chat client with native tool calls for OpenAI-compatible endpoints and Ollama.
+
+    Compatibility ladder (from the Clouds_Coder OllamaClient): an endpoint that rejects
+    `tool_choice` is retried without it; one that rejects role=tool gets tool results as user
+    messages; one that rejects `tools` is driven through a text protocol
+    (<tool_call>{"name":..., "arguments":{...}}</tool_call>). Transient HTTP and network errors
+    are retried with exponential backoff, honouring Retry-After, inside a total deadline.
+    """
+
+    def __init__(
+        self,
+        cfg: Dict[str, Any],
+        *,
+        http_json: Callable[[str, Dict[str, Any], Dict[str, str], float], Dict[str, Any]],
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.provider = str(cfg.get("provider") or "openai").strip().lower()
+        self.endpoint = tak_complete_chat_endpoint(str(cfg.get("base_url") or ""), self.provider)
+        self.model = str(cfg.get("model") or "").strip()
+        self.api_key = str(cfg.get("api_key") or "").strip()
+        try:
+            self.temperature = float(cfg.get("temperature") if cfg.get("temperature") is not None else 0.2)
+        except Exception:
+            self.temperature = 0.2
+        try:
+            self.timeout_s = float(max(10.0, min(1800.0, float(cfg.get("request_timeout_s") or 180.0))))
+        except Exception:
+            self.timeout_s = 180.0
+        try:
+            self.max_retries = int(max(0, min(6, int(cfg.get("max_retries") if cfg.get("max_retries") is not None else 3))))
+        except Exception:
+            self.max_retries = 3
+        self.extra_headers: Dict[str, str] = {}
+        if self.provider == "custom":
+            try:
+                hd = json.loads(str(cfg.get("custom_headers") or "") or "{}")
+                if isinstance(hd, dict):
+                    self.extra_headers = {str(k): str(v).replace("${api_key}", self.api_key) for k, v in hd.items()}
+            except Exception:
+                self.extra_headers = {}
+        self._http_json = http_json
+        self._sleep = sleep
+        self.native_tools = str(os.environ.get("TCAD_AGENT_TEXT_TOOLS", "") or "").strip().lower() not in {"1", "true", "yes", "on"}
+        self.tool_role_ok = True
+        self.tool_choice_ok = True
+        self.send_max_tokens = True
+        self.usage = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "retries": 0}
+
+    # -- message shaping -------------------------------------------------
+    def _headers(self) -> Dict[str, str]:
+        h = {"Content-Type": "application/json"}
+        if self.provider != "ollama" and self.api_key:
+            h["Authorization"] = f"Bearer {self.api_key}"
+        h.update(self.extra_headers)
+        return h
+
+    @staticmethod
+    def _text_tool_manual(tools: List[Dict[str, Any]]) -> str:
+        lines = [
+            "TOOLS. You act by calling tools. To call tools, reply with one or more blocks of the form",
+            '<tool_call>{"name": "<tool name>", "arguments": {...}}</tool_call>',
+            "and nothing else in that reply. Tool results come back in the next user message.",
+            "Available tools (JSON-schema parameters):",
+        ]
+        for t in tools:
+            fn = t.get("function", {})
+            params = json.dumps(fn.get("parameters", {}), ensure_ascii=False, separators=(",", ":"))
+            lines.append(f"- {fn.get('name')}: {fn.get('description', '')} params={params}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _flatten_tool_history(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Rewrite assistant tool_calls / role=tool turns as plain text turns."""
+        out: List[Dict[str, Any]] = []
+        for m in messages:
+            role = m.get("role")
+            if role == "assistant" and m.get("tool_calls"):
+                parts = [str(m.get("content") or "").strip()]
+                for c in m.get("tool_calls") or []:
+                    fn = c.get("function", {}) if isinstance(c, dict) else {}
+                    parts.append('<tool_call>{"name": %s, "arguments": %s}</tool_call>' % (
+                        json.dumps(str(fn.get("name") or "")), str(fn.get("arguments") or "{}")))
+                out.append({"role": "assistant", "content": "\n".join(p for p in parts if p)})
+            elif role == "tool":
+                body = f"[tool_result name={m.get('name', '')} id={m.get('tool_call_id', '')}]\n{m.get('content', '')}"
+                if out and out[-1].get("role") == "user" and str(out[-1].get("content", "")).startswith("[tool_result"):
+                    out[-1] = {"role": "user", "content": out[-1]["content"] + "\n\n" + body}
+                else:
+                    out.append({"role": "user", "content": body})
+            else:
+                out.append({"role": role, "content": str(m.get("content") or "")})
+        return out
+
+    def _shape_messages(self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+        if tools and not self.native_tools:
+            msgs = self._flatten_tool_history(messages)
+            manual = self._text_tool_manual(tools)
+            if msgs and msgs[0].get("role") == "system":
+                msgs[0] = {"role": "system", "content": str(msgs[0].get("content", "")) + "\n\n" + manual}
+            else:
+                msgs.insert(0, {"role": "system", "content": manual})
+            return msgs
+        if not self.tool_role_ok:
+            return self._flatten_tool_history(messages)
+        if self.provider == "ollama":
+            msgs = []
+            for m in messages:
+                m2 = dict(m)
+                if m2.get("tool_calls"):
+                    calls = []
+                    for c in m2["tool_calls"]:
+                        fn = dict(c.get("function", {}))
+                        args, _ = tak_parse_tool_arguments(fn.get("arguments"))
+                        calls.append({"function": {"name": fn.get("name"), "arguments": args}})
+                    m2["tool_calls"] = calls
+                if m2.get("role") == "tool":
+                    m2 = {"role": "tool", "content": str(m2.get("content", "")), "tool_name": m2.get("name", "")}
+                msgs.append(m2)
+            return msgs
+        return [dict(m) for m in messages]
+
+    # -- request / response ----------------------------------------------
+    def _payload(self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]], tool_choice: Optional[str], max_tokens: int) -> Dict[str, Any]:
+        msgs = self._shape_messages(messages, tools)
+        native = bool(tools) and self.native_tools
+        if self.provider == "ollama":
+            p: Dict[str, Any] = {
+                "model": self.model or "qwen2.5",
+                "messages": msgs,
+                "stream": False,
+                "options": {"temperature": self.temperature, "num_predict": int(max_tokens)},
+            }
+            if native:
+                p["tools"] = tools
+            return p
+        p = {"model": self.model, "messages": msgs, "temperature": self.temperature, "stream": False}
+        if self.send_max_tokens:
+            p["max_tokens"] = int(max_tokens)
+        if native:
+            p["tools"] = tools
+            if tool_choice and self.tool_choice_ok:
+                p["tool_choice"] = {"type": "function", "function": {"name": str(tool_choice)}}
+        return p
+
+    @staticmethod
+    def _content_text(content: Any) -> Tuple[str, str]:
+        thinking: List[str] = []
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, dict):
+                    if str(part.get("type", "")).lower() in {"reasoning", "thinking", "thought"}:
+                        thinking.append(str(part.get("text") or part.get("content") or ""))
+                        continue
+                    if part.get("text"):
+                        parts.append(str(part.get("text")))
+                elif part:
+                    parts.append(str(part))
+            content = "\n".join(parts)
+        main, inline = _tak_strip_think(str(content or ""))
+        if inline:
+            thinking.append(inline)
+        return main, "\n".join(t for t in thinking if t)
+
+    def _parse_response(self, js: Dict[str, Any], used_native: bool) -> Dict[str, Any]:
+        if not isinstance(js, dict):
+            raise TakLLMError("non-JSON response", retryable=True)
+        if js.get("error") and not js.get("choices") and not js.get("message"):
+            err = js.get("error")
+            txt = json.dumps(err, ensure_ascii=False)[:600] if isinstance(err, (dict, list)) else str(err)[:600]
+            code = 0
+            if isinstance(err, dict):
+                try:
+                    code = int(err.get("code") or err.get("status") or 0)
+                except Exception:
+                    code = 0
+            raise TakLLMError(f"provider error: {txt}", status=code, body=txt, retryable=(code in TAK_RETRY_STATUSES or code == 0))
+        tool_calls: List[Dict[str, Any]] = []
+        finish = ""
+        usage = js.get("usage") if isinstance(js.get("usage"), dict) else {}
+        if self.provider == "ollama" and isinstance(js.get("message"), dict):
+            msg = js["message"]
+            finish = str(js.get("done_reason") or "")
+            usage = {"prompt_tokens": js.get("prompt_eval_count", 0), "completion_tokens": js.get("eval_count", 0)}
+        else:
+            choices = js.get("choices")
+            if not isinstance(choices, list) or not choices:
+                raise TakLLMError(f"response without choices: {str(js)[:300]}", retryable=True)
+            ch = choices[0] if isinstance(choices[0], dict) else {}
+            msg = ch.get("message") if isinstance(ch.get("message"), dict) else {}
+            finish = str(ch.get("finish_reason") or "")
+        content, thinking = self._content_text(msg.get("content"))
+        for key in ("reasoning_content", "reasoning", "thinking", "thought"):
+            v = msg.get(key)
+            if isinstance(v, str) and v.strip():
+                thinking = (thinking + "\n" + v).strip()
+        raw_calls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else []
+        if not raw_calls and isinstance(msg.get("function_call"), dict):
+            raw_calls = [{"id": "", "function": msg["function_call"]}]
+        for i, c in enumerate(raw_calls):
+            if not isinstance(c, dict):
+                continue
+            fn = c.get("function") if isinstance(c.get("function"), dict) else {}
+            name = str(fn.get("name") or c.get("name") or "").strip()
+            if not name:
+                continue
+            args = fn.get("arguments", c.get("arguments", {}))
+            if not isinstance(args, str):
+                args = json.dumps(args if args is not None else {}, ensure_ascii=False)
+            tool_calls.append({"id": str(c.get("id") or f"call_{secrets.token_hex(4)}_{i}"), "name": name, "arguments": args})
+        if not tool_calls and not used_native and content:
+            # Text protocol: <tool_call>{...}</tool_call> blocks (also accept a bare JSON call).
+            blocks = _TAK_TEXT_CALL_RE.findall(content)
+            if not blocks:
+                m = re.fullmatch(r"\s*(?:```(?:json)?\s*)?(\{[\s\S]*\})\s*(?:```)?\s*", content)
+                if m and '"name"' in m.group(1) and '"arguments"' in m.group(1):
+                    blocks = [m.group(1)]
+            for i, b in enumerate(blocks):
+                obj, _ = tak_parse_tool_arguments(b)
+                name = str(obj.get("name") or obj.get("tool") or "").strip()
+                if not name:
+                    continue
+                args = obj.get("arguments", obj.get("args", obj.get("parameters", {})))
+                tool_calls.append({
+                    "id": f"txt_{secrets.token_hex(4)}_{i}",
+                    "name": name,
+                    "arguments": args if isinstance(args, str) else json.dumps(args or {}, ensure_ascii=False),
+                })
+            if tool_calls:
+                content = _TAK_TEXT_CALL_RE.sub("", content).strip()
+        return {"content": content, "thinking": thinking, "tool_calls": tool_calls, "finish_reason": finish, "usage": usage}
+
+    def _compat_adjust(self, status: int, body: str, payload: Dict[str, Any]) -> bool:
+        """Adjust capability flags after a 400/404/422; True when a retry may succeed."""
+        if status not in {400, 404, 405, 415, 422}:
+            return False
+        low = str(body or "").lower()
+        if "tool_choice" in payload and self.tool_choice_ok and ("tool_choice" in low or "tool choice" in low):
+            self.tool_choice_ok = False
+            return True
+        if self.tool_role_ok and "role" in low and ("tool" in low or "function" in low):
+            self.tool_role_ok = False
+            return True
+        if "max_tokens" in payload and self.send_max_tokens and ("max_tokens" in low or "max tokens" in low):
+            self.send_max_tokens = False
+            return True
+        if "tools" in payload and self.native_tools and any(
+            k in low for k in ("tool", "function call", "function_call", "functions", "not support", "unsupported", "unrecognized", "unknown field", "extra inputs")
+        ):
+            self.native_tools = False
+            return True
+        if "tool_choice" in payload and self.tool_choice_ok:
+            # Ambiguous invalid-parameter error: the optional field is the first thing to drop.
+            self.tool_choice_ok = False
+            return True
+        return False
+
+    def chat(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[str] = None,
+        max_tokens: int = 4096,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        on_retry: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Any]:
+        if not self.endpoint:
+            raise TakLLMError("LLM endpoint is not configured")
+        attempts = int(self.max_retries) + 1
+        deadline = time.time() + float(self.timeout_s) * float(attempts) + 30.0
+        compat_retries = 0
+        attempt = 0
+        last: Optional[BaseException] = None
+        while attempt < attempts:
+            if cancel_check is not None and cancel_check():
+                raise TakCancelled("cancelled")
+            remaining = deadline - time.time()
+            if remaining <= 1.0:
+                break
+            payload = self._payload(messages, tools, tool_choice, max_tokens)
+            used_native = bool(tools) and self.native_tools
+            try:
+                js = self._http_json(self.endpoint, payload, self._headers(), float(min(self.timeout_s, remaining)))
+                out = self._parse_response(js, used_native)
+                self.usage["calls"] += 1
+                u = out.get("usage") or {}
+                for k in ("prompt_tokens", "completion_tokens"):
+                    try:
+                        self.usage[k] += int(u.get(k) or 0)
+                    except Exception:
+                        pass
+                return out
+            except TakCancelled:
+                raise
+            except Exception as exc:
+                last = exc
+                status = int(getattr(exc, "status", 0) or 0)
+                body = str(getattr(exc, "body_text", "") or getattr(exc, "body", "") or "")
+                if status and compat_retries < 4 and self._compat_adjust(status, body, payload):
+                    compat_retries += 1
+                    if on_retry is not None:
+                        on_retry(f"endpoint rejected a request field (HTTP {status}); retrying in compatibility mode")
+                    continue
+                retry_after: Optional[float] = getattr(exc, "retry_after", None)
+                hdrs = getattr(exc, "headers", None)
+                if retry_after is None and isinstance(hdrs, dict):
+                    try:
+                        retry_after = float(hdrs.get("retry-after") or hdrs.get("Retry-After") or "")
+                    except Exception:
+                        retry_after = None
+                if isinstance(exc, TakLLMError):
+                    retryable = exc.retryable
+                elif status:
+                    retryable = status in TAK_RETRY_STATUSES
+                else:
+                    txt = f"{type(exc).__name__}: {exc}".lower()
+                    retryable = any(k in txt for k in (
+                        "timed out", "timeout", "connection", "reset", "refused", "remote end closed",
+                        "incomplete", "temporarily", "unavailable", "eof", "broken pipe", "urlerror", "ssl"))
+                attempt += 1
+                if not retryable or attempt >= attempts:
+                    break
+                self.usage["retries"] += 1
+                delay = min(30.0, 1.5 * (2.0 ** (attempt - 1))) + random.uniform(0.0, 0.6)
+                if retry_after is not None and math.isfinite(retry_after):
+                    delay = max(delay, min(60.0, float(retry_after)))
+                if on_retry is not None:
+                    on_retry(f"LLM call failed ({str(exc)[:160]}); retry {attempt}/{attempts - 1} in {delay:.1f}s")
+                t_end = time.time() + delay
+                while time.time() < t_end:
+                    if cancel_check is not None and cancel_check():
+                        raise TakCancelled("cancelled")
+                    self._sleep(min(0.5, max(0.0, t_end - time.time())))
+        if isinstance(last, TakLLMError):
+            raise last
+        status = int(getattr(last, "status", 0) or 0)
+        body = str(getattr(last, "body_text", "") or "")[:400]
+        raise TakLLMError(f"LLM request failed: {last}" + (f" | {body}" if body else ""), status=status, body=body)
+
+
+class TcadAgentLoop:
+    """Native tool-call agent loop (Clouds_Coder `_agent_worker` core).
+
+    Each round sends the conversation and the tool specs to the model. Tool calls are
+    canonicalized, their arguments repaired, dispatched, and answered with role=tool results.
+    A text reply without tool calls ends the task unless todo items are still open (bounded
+    auto-continue). Empty replies, truncated replies, repeated identical calls and runs of tool
+    errors get recovery hints; near the round budget the model is forced to call `finish`.
+    Old tool traffic is compacted when the context grows past its budget.
+    """
+
+    def __init__(
+        self,
+        client: TcadToolCallClient,
+        registry: TakToolRegistry,
+        *,
+        system_prompt: str,
+        todo: Optional[TakTodoManager] = None,
+        max_rounds: int = 24,
+        max_tokens: int = 4096,
+        context_budget_chars: int = 120000,
+        max_tool_result_chars: int = 7000,
+        on_event: Optional[Callable[[str, str, Dict[str, Any]], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        finish_tool: str = "finish",
+        ask_tool: str = "ask_user",
+    ) -> None:
+        self.client = client
+        self.registry = registry
+        self.system_prompt = str(system_prompt or "")
+        self.todo = todo or TakTodoManager()
+        self.max_rounds = int(max(2, max_rounds))
+        self.max_tokens = int(max_tokens)
+        self.context_budget_chars = int(max(20000, context_budget_chars))
+        self.max_tool_result_chars = int(max(800, max_tool_result_chars))
+        self.on_event = on_event
+        self.cancel_check = cancel_check
+        self.finish_tool = finish_tool
+        self.ask_tool = ask_tool
+        self.messages: List[Dict[str, Any]] = []
+        self.stats = {"rounds": 0, "tool_calls": 0, "tool_errors": 0, "compactions": 0}
+
+    def _emit(self, kind: str, text: str, **extra: Any) -> None:
+        if self.on_event is not None:
+            try:
+                self.on_event(kind, str(text), extra)
+            except Exception:
+                pass
+
+    def _cancelled(self) -> bool:
+        try:
+            return bool(self.cancel_check is not None and self.cancel_check())
+        except Exception:
+            return False
+
+    def _fmt_result(self, result: Any) -> str:
+        try:
+            txt = json.dumps(result, ensure_ascii=False, default=str)
+        except Exception:
+            txt = str(result)
+        n = len(txt)
+        if n > self.max_tool_result_chars:
+            keep = self.max_tool_result_chars
+            txt = txt[:keep] + f" …[truncated {n - keep} chars; request a narrower query]"
+        return txt
+
+    @staticmethod
+    def _brief(obj: Any, limit: int = 160) -> str:
+        try:
+            s = json.dumps(obj, ensure_ascii=False, default=str)
+        except Exception:
+            s = str(obj)
+        return s if len(s) <= limit else s[: limit - 1] + "…"
+
+    def _size(self) -> int:
+        n = 0
+        for m in self.messages:
+            n += len(str(m.get("content") or ""))
+            for c in m.get("tool_calls") or []:
+                n += len(str((c.get("function") or {}).get("arguments") or ""))
+        return n
+
+    def _compact(self) -> None:
+        """Shrink old tool traffic, then drop whole old rounds (pairs stay intact)."""
+        if self._size() <= self.context_budget_chars:
+            return
+        self.stats["compactions"] += 1
+        tool_idx = [i for i, m in enumerate(self.messages) if m.get("role") == "tool"]
+        keep_recent = set(tool_idx[-6:])
+        for i in tool_idx:
+            if i in keep_recent:
+                continue
+            c = str(self.messages[i].get("content") or "")
+            if len(c) > 480:
+                self.messages[i]["content"] = c[:400] + f" …[compacted {len(c) - 400} chars]"
+        asst_idx = [i for i, m in enumerate(self.messages) if m.get("role") == "assistant" and m.get("tool_calls")]
+        for i in asst_idx[:-3]:
+            for c in self.messages[i].get("tool_calls") or []:
+                fn = c.get("function") or {}
+                a = str(fn.get("arguments") or "")
+                if len(a) > 1200:
+                    keys: List[str] = []
+                    try:
+                        keys = list(json.loads(a).keys())[:12]
+                    except Exception:
+                        pass
+                    fn["arguments"] = json.dumps({"_compacted": True, "keys": keys})
+        if self._size() <= self.context_budget_chars:
+            self._emit("status", "Context compacted (old tool results shortened).")
+            return
+        # Drop the oldest complete rounds after the first user turn.
+        first_user = next((i for i, m in enumerate(self.messages) if m.get("role") == "user"), 0)
+        start = first_user + 1
+        dropped = 0
+        while self._size() > self.context_budget_chars:
+            j = start
+            while j < len(self.messages) and not (self.messages[j].get("role") == "assistant" and self.messages[j].get("tool_calls")):
+                j += 1
+            if j >= len(self.messages) - 8:
+                break
+            k = j + 1
+            while k < len(self.messages) and self.messages[k].get("role") == "tool":
+                k += 1
+            del self.messages[j:k]
+            dropped += 1
+        if dropped:
+            note = {
+                "role": "user",
+                "content": "[context note] Earlier tool rounds were removed to save context. "
+                "The draft recipe and model state are authoritative: call get_state if you need them again.",
+            }
+            if not str(self.messages[start].get("content") or "").startswith("[context note]"):
+                self.messages.insert(start, note)
+            self._emit("status", f"Context compacted ({dropped} old rounds removed).")
+
+    def run(self, conversation: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Run until finish / ask_user / text answer / budget. Returns the outcome summary."""
+        self.messages = [{"role": "system", "content": self.system_prompt}] + [dict(m) for m in conversation]
+        final_text = ""
+        stop_reason = "max_rounds"
+        finish_args: Dict[str, Any] = {}
+        empty_streak = 0
+        nudges = 0
+        length_nudges = 0
+        consec_errors = 0
+        recent: deque = deque(maxlen=8)
+        forced_announced = False
+        rnd = 0
+        while rnd < self.max_rounds:
+            if self._cancelled():
+                stop_reason = "cancelled"
+                break
+            rnd += 1
+            self.stats["rounds"] = rnd
+            self._compact()
+            force = rnd >= self.max_rounds - 1 and self.finish_tool in self.registry.tools
+            if force and not forced_announced:
+                forced_announced = True
+                self.messages.append({
+                    "role": "user",
+                    "content": "[budget] The round budget is almost used up. Stop editing now and call "
+                    f"`{self.finish_tool}` with a summary of what was done, what was verified and what remains open.",
+                })
+            self._emit("llm", f"Round {rnd}/{self.max_rounds}: asking the model" + (" (finish required)" if force else ""), round=rnd)
+            try:
+                resp = self.client.chat(
+                    self.messages,
+                    tools=self.registry.specs(),
+                    tool_choice=self.finish_tool if force else None,
+                    max_tokens=self.max_tokens,
+                    cancel_check=self.cancel_check,
+                    on_retry=lambda t: self._emit("status", t),
+                )
+            except TakCancelled:
+                stop_reason = "cancelled"
+                break
+            content = str(resp.get("content") or "")
+            calls = resp.get("tool_calls") or []
+            finish_reason = str(resp.get("finish_reason") or "").lower()
+            thinking = str(resp.get("thinking") or "").strip()
+            if thinking:
+                self._emit("thinking", thinking[-600:], round=rnd)
+            if calls:
+                empty_streak = 0
+                self.messages.append({
+                    "role": "assistant",
+                    "content": content,
+                    "tool_calls": [
+                        {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls
+                    ],
+                })
+                if content.strip():
+                    self._emit("assistant", content.strip()[:600], round=rnd)
+                for c in calls:
+                    if self._cancelled():
+                        stop_reason = "cancelled"
+                        break
+                    name = self.registry.canonical(c["name"])
+                    args, problem = tak_parse_tool_arguments(c.get("arguments"))
+                    if name not in self.registry.tools:
+                        result: Any = {"ok": False, "error": f"Unknown tool {c['name']!r}. Valid tools: {', '.join(self.registry.names())}."}
+                    elif problem and not args:
+                        result = {"ok": False, "error": f"{problem}. Send the call again with a valid JSON object; split large edits into several calls."}
+                    else:
+                        sig = name + "|" + json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)[:4000]
+                        repeats = sum(1 for s in recent if s == sig)
+                        self._emit("tool", f"{name}({self._brief(args, 180)})", tool=name, round=rnd)
+                        t0 = time.time()
+                        try:
+                            result = self.registry.call(name, args)
+                        except TakCancelled:
+                            stop_reason = "cancelled"
+                            break
+                        except Exception as exc:
+                            result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                        if not isinstance(result, dict):
+                            result = {"ok": True, "result": result}
+                        if problem:
+                            result.setdefault("warning", problem)
+                        if repeats >= 2:
+                            result["loop_warning"] = (
+                                f"This identical {name} call already ran {repeats} times. Change the approach "
+                                f"(different parameters or another tool) or call {self.finish_tool}."
+                            )
+                        recent.append(sig)
+                        result.setdefault("elapsed_s", round(time.time() - t0, 3))
+                    ok = not (isinstance(result, dict) and result.get("ok") is False)
+                    self.stats["tool_calls"] += 1
+                    if ok:
+                        consec_errors = 0
+                    else:
+                        consec_errors += 1
+                        self.stats["tool_errors"] += 1
+                    self._emit(
+                        "tool_result",
+                        f"{name}: " + ("ok" if ok else "error") + " " + self._brief(result.get("error") if not ok else result.get("summary", ""), 220),
+                        tool=name, ok=ok, round=rnd,
+                    )
+                    self.messages.append({"role": "tool", "tool_call_id": c["id"], "name": name, "content": self._fmt_result(result)})
+                    if ok and name == self.finish_tool:
+                        finish_args = dict(args)
+                        final_text = str(args.get("summary") or args.get("message") or content or "").strip()
+                        stop_reason = "finish"
+                        break
+                    elif ok and name == self.ask_tool:
+                        final_text = str(args.get("question") or args.get("message") or "").strip()
+                        stop_reason = "ask_user"
+                        break
+                if stop_reason in {"finish", "ask_user", "cancelled"}:
+                    # Close any calls that were skipped after the stop so the history stays paired.
+                    answered = {m.get("tool_call_id") for m in self.messages if m.get("role") == "tool"}
+                    for c in calls:
+                        if c["id"] not in answered:
+                            self.messages.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": '{"ok": false, "error": "skipped"}'})
+                    break
+                if consec_errors >= 10:
+                    stop_reason = "tool_errors"
+                    break
+                if consec_errors >= 4 and consec_errors % 4 == 0:
+                    self.messages.append({
+                        "role": "user",
+                        "content": "[recovery] Several tool calls failed in a row. Re-read the error messages, check "
+                        "step indices and parameter names with get_state / get_step_schema, then continue.",
+                    })
+                continue
+            # No tool calls.
+            if finish_reason in {"length", "max_tokens"} and length_nudges < 3:
+                length_nudges += 1
+                if content.strip():
+                    self.messages.append({"role": "assistant", "content": content})
+                self.messages.append({
+                    "role": "user",
+                    "content": "[recovery] Your reply was cut off by the output limit. Continue, and put large "
+                    "changes into several smaller tool calls.",
+                })
+                continue
+            if not content.strip():
+                empty_streak += 1
+                if empty_streak <= 3:
+                    self._emit("status", f"Empty model reply (thinking only); nudging ({empty_streak}/3).")
+                    self.messages.append({
+                        "role": "user",
+                        "content": "[recovery] No tool call or answer was received. Continue the task: call the next "
+                        f"tool, or call {self.finish_tool} with a summary.",
+                    })
+                    continue
+                stop_reason = "empty"
+                break
+            self.messages.append({"role": "assistant", "content": content})
+            open_items = self.todo.open_items()
+            if open_items and nudges < 3:
+                nudges += 1
+                self._emit("assistant", content.strip()[:600], round=rnd)
+                self.messages.append({
+                    "role": "user",
+                    "content": "[auto-continue] These todo items are still open:\n"
+                    + "\n".join(f"- {it['content']} ({it['status']})" for it in open_items[:12])
+                    + f"\nContinue with tools, update the list with todo_write, or call {self.finish_tool} if the task is done.",
+                })
+                continue
+            final_text = content.strip()
+            stop_reason = "answer"
+            break
+        return {
+            "stop_reason": stop_reason,
+            "final_text": final_text,
+            "finish": finish_args,
+            "rounds": rnd,
+            "stats": dict(self.stats),
+            "usage": dict(self.client.usage),
+            "todo": list(self.todo.items),
+        }
+
+TAK_KNOWN_PROVIDERS = {
+    "openai", "siliconflow", "ollama", "custom", "openai_compat", "openai-compatible", "openai_compatible",
+    "openai compat", "custom_http", "custom-http", "custom http",
+}
+
+
+def tak_alias_provider_blob(obj: Any) -> Any:
+    """Map a provider alias (openrouter, kimi, glm, deepseek, ...) onto the OpenAI-compatible keys.
+
+    Config files such as LLM_All_In_One.config.json name the active provider and carry
+    `{alias}_url`, `{alias}_key` and `{alias}_model`. The legacy mapper only knows openai,
+    siliconflow, ollama and custom, and silently used the openai_* fields for any other name.
+    """
+    if not isinstance(obj, dict):
+        return obj
+    raw = ""
+    for pk in ("agent_provider", "research_provider", "provider"):
+        raw = str(obj.get(pk) or "").strip().lower()
+        if raw:
+            break
+    alias = re.sub(r"[^a-z0-9_]+", "", raw)
+    if not alias or raw in TAK_KNOWN_PROVIDERS or alias in TAK_KNOWN_PROVIDERS:
+        return obj
+    url = obj.get(f"{alias}_url") or obj.get(f"{alias}_base_url")
+    key = obj.get(f"{alias}_key") or obj.get(f"{alias}_api_key")
+    mdl = obj.get(f"{alias}_model")
+    if not (url or key or mdl):
+        return obj
+    out = dict(obj)
+    for pk in ("agent_provider", "research_provider", "provider"):
+        if pk in out:
+            out[pk] = "openai"
+    out["provider"] = "openai"
+    for src, dst in ((url, "openai_url"), (key, "openai_key"), (mdl, "openai_model")):
+        if src:
+            out[dst] = src
+            out["research_" + dst] = src
+    out["provider_alias"] = alias
+    return out
+
+
 def _webui_worker_main(
     conn: Any,
     storage_dir_str: str,
@@ -35921,17 +39418,28 @@ def _webui_worker_main(
     # -----------------------------------------------------------------------
 
     def _agent_load_llm_test_config() -> Dict[str, Any]:
-        """Optional fallback: reuse repo-local `LLM_Test_Config.json` if present."""
+        """Optional fallback: a repo-local LLM config file.
+
+        Candidates in order: $TCAD_LLM_CONFIG, LLM_Test_Config.json, LLM_All_In_One.config.json.
+        Provider aliases (openrouter, kimi, glm, ...) are mapped onto the OpenAI-compatible keys.
+        """
+        cands: List[Path] = []
+        envp = str(os.environ.get("TCAD_LLM_CONFIG", "") or "").strip()
+        if envp:
+            cands.append(Path(envp).expanduser())
         try:
-            cfg_path = (_webui_launch_root() / "LLM_Test_Config.json").resolve()
+            root0 = _webui_launch_root()
+            cands.extend([root0 / "LLM_Test_Config.json", root0 / "LLM_All_In_One.config.json"])
         except Exception:
-            cfg_path = _webui_launch_root() / "LLM_Test_Config.json"
-        try:
-            if cfg_path.exists() and cfg_path.is_file():
-                js = json.loads(cfg_path.read_text(encoding="utf-8"))
-                return js if isinstance(js, dict) else {}
-        except Exception:
-            return {}
+            pass
+        for cfg_path in cands:
+            try:
+                if cfg_path.exists() and cfg_path.is_file():
+                    js = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    if isinstance(js, dict) and js:
+                        return tak_alias_provider_blob(js)
+            except Exception:
+                continue
         return {}
 
     def _agent_load_global_config() -> Dict[str, Any]:
@@ -36004,6 +39512,7 @@ def _webui_worker_main(
             return {}
         if not isinstance(obj, dict):
             return {}
+        obj = tak_alias_provider_blob(obj)
 
         def _pick_str(*keys: str) -> str:
             for k in keys:
@@ -36112,6 +39621,8 @@ def _webui_worker_main(
         orchestration_mode = str(saved.get("orchestration_mode") or "multi").strip().lower()
         if orchestration_mode not in {"multi", "quick"}:
             orchestration_mode = "multi"
+        agent_loop = str(_env("TCAD_AGENT_LOOP") or saved.get("agent_loop") or "native").strip().lower()
+        agent_loop = "legacy" if agent_loop in {"legacy", "pipeline", "old", "classic"} else "native"
         use_templates = True
         try:
             if "use_templates" in saved:
@@ -36358,6 +39869,7 @@ def _webui_worker_main(
             "custom_headers": custom_headers,
             "custom_payload": custom_payload,
             "orchestration_mode": orchestration_mode,
+            "agent_loop": agent_loop,
             "use_templates": bool(use_templates),
             "role_overrides": role_overrides,
             "fallback_chain": fallback_chain,
@@ -36467,6 +39979,12 @@ def _webui_worker_main(
         orchestration_mode = _s("orchestration_mode", 32).lower()
         if orchestration_mode in {"multi", "quick"}:
             cfg["orchestration_mode"] = orchestration_mode
+            cfg["agent_loop"] = "legacy"
+        elif orchestration_mode == "native":
+            cfg["agent_loop"] = "native"
+        _al = _s("agent_loop", 16).lower()
+        if _al in {"native", "legacy"}:
+            cfg["agent_loop"] = _al
         if "use_templates" in upd:
             try:
                 cfg["use_templates"] = bool(upd.get("use_templates", True))
@@ -36712,6 +40230,7 @@ def _webui_worker_main(
                 "temperature",
                 "request_timeout_s",
                 "orchestration_mode",
+                "agent_loop",
                 "use_templates",
                 "max_retries",
                 "skills_dir",
@@ -38900,6 +42419,8 @@ def _webui_worker_main(
 
         provider = str(cfg.get("provider") or "openai").strip().lower()
         base_url = str(cfg.get("base_url") or "").strip()
+        if provider in {"openai", "siliconflow"} and base_url:
+            base_url = tak_complete_chat_endpoint(base_url, provider)
         model_name = str(cfg.get("model") or "").strip()
         api_key = str(cfg.get("api_key") or "").strip()
         temperature = float(cfg.get("temperature") if cfg.get("temperature") is not None else 0.2)
@@ -43014,8 +46535,8 @@ def _webui_worker_main(
                 voxel_nm = 5.0
         if nx <= 0 or ny <= 0:
             try:
-                gx = int(model.grid.shape[0])
-                gy = int(model.grid.shape[1])
+                gx = int(model.grid_shape[0])
+                gy = int(model.grid_shape[1])
             except Exception:
                 gx, gy = 1, 1
             if nx <= 0:
@@ -46307,8 +49828,8 @@ def _webui_worker_main(
 
         def _domain(self) -> Tuple[int, int, float, float, float]:
             try:
-                nx = int(self.model.grid.shape[0])
-                ny = int(self.model.grid.shape[1])
+                nx = int(self.model.grid_shape[0])
+                ny = int(self.model.grid_shape[1])
             except Exception:
                 nx, ny = 64, 64
             try:
@@ -47732,7 +51253,7 @@ def _webui_worker_main(
 
         # Domain size in XY.
         try:
-            nx, ny, _ = model.grid.shape
+            nx, ny, _ = model.grid_shape
             voxel_nm = float(model.voxel_size_nm)
         except Exception:
             nx, ny = 256, 256
@@ -55117,7 +58638,7 @@ def _webui_worker_main(
 
     def _agent_flow_metrics_summary() -> Dict[str, Any]:
         """Compute compact, model-internal metrics for agent expected/actual comparisons."""
-        voxel_nm = float(getattr(model, "voxel_size_nm", 1.0) or 1.0)
+        voxel_nm = float(getattr(model, "view_voxel_nm", None) or getattr(model, "voxel_size_nm", 1.0) or 1.0)
         try:
             hm = model.height_map.astype(np.float64, copy=False)
         except Exception:
@@ -56608,9 +60129,9 @@ def _webui_worker_main(
     def _loop_cache_context_signature() -> str:
         # Include domain + voxel + materials. (Step params are part of station signatures.)
         try:
-            shape = tuple(int(v) for v in model.grid.shape)
-        except Exception:
             shape = tuple(int(v) for v in model.grid_shape)
+        except Exception:
+            shape = tuple(int(v) for v in model.grid.shape)
         voxel = float(getattr(model, "voxel_size_nm", 0.0) or 0.0)
         h = hashlib.blake2s(digest_size=16)
         h.update(_material_db_sig.encode("ascii", "ignore"))
@@ -57451,7 +60972,7 @@ def _webui_worker_main(
                         post_h = model.height_map
                         try:
                             delta_layers = post_h.astype(np.float64, copy=False) - pre_h.astype(np.float64, copy=False)
-                            delta_nm = delta_layers * float(model.voxel_size_nm)
+                            delta_nm = delta_layers * float(getattr(model, "view_voxel_nm", model.voxel_size_nm))
                             mean_nm = float(np.mean(delta_nm))
                             p90_nm = float(np.percentile(delta_nm, 90))
                             std_nm = float(np.std(delta_nm))
@@ -57564,7 +61085,7 @@ def _webui_worker_main(
                         conn_comp_count = None
                         try:
                             if isinstance(open_cols, np.ndarray) and open_cols.size:
-                                cdmet = _agent_open_mask_feature_metrics(open_cols, float(model.voxel_size_nm), max_lines=32)
+                                cdmet = _agent_open_mask_feature_metrics(open_cols, float(getattr(model, "view_voxel_nm", model.voxel_size_nm)), max_lines=32)
                                 cd_axis = str(cdmet.get("cd_axis", "") or "").strip() or None
                                 cd_p50 = cdmet.get("cd_nm_p50")
                                 cd_p10 = cdmet.get("cd_nm_p10")
@@ -57977,6 +61498,10 @@ def _webui_worker_main(
                 # may keep showing stale previews because `rev` never changes.
                 model_revision += 1
                 preview_ready.clear()
+                try:
+                    _live_preview_publish(f"step {int(i) + 1}", step_index=int(i), step_name=str(step.name))
+                except Exception:
+                    pass
                 # Per-step snapshot cache (time travel): snapshot after each step so edits can resume from i-1.
                 try:
                     try:
@@ -58172,7 +61697,7 @@ def _webui_worker_main(
             # `solid`: smoothed contour, watertight/closed surface, opaque rendering on the client.
             # `fast`: coarser contour for speed, still watertight/closed (rendered as "x-ray" via transparency on the client).
             grid = model.grid
-            voxel = float(model.voxel_size_nm)
+            voxel = float(getattr(model, "view_voxel_nm", model.voxel_size_nm))
             voxel_um = float(voxel) / 1000.0
             boxes = model.get_material_boxes()
             mesh_items: List[Dict[str, Any]] = []
@@ -58674,7 +62199,7 @@ def _webui_worker_main(
         items_meta = mesh_pack.get("meshes", []) if isinstance(mesh_pack, dict) else []
         if not isinstance(items_meta, list):
             items_meta = []
-        voxel_um = float(mesh_pack.get("voxel_um", float(model.voxel_size_nm) / 1000.0))
+        voxel_um = float(mesh_pack.get("voxel_um", float(getattr(model, "view_voxel_nm", model.voxel_size_nm)) / 1000.0))
 
         visible_ids: Set[int] = set()
         vis_in = payload.get("visible_mat_ids")
@@ -59004,7 +62529,7 @@ def _webui_worker_main(
 
         stride = 1 if q == "high" else (2 if q == "medium" else 3)
         stride = int(np.clip(stride, 1, 6))
-        voxel_um = float(model.voxel_size_nm) / 1000.0
+        voxel_um = float(getattr(model, "view_voxel_nm", model.voxel_size_nm)) / 1000.0
         gx, gy, gz = (int(v) for v in model.grid.shape)
         # Deterministic sampling per revision to avoid flicker while rotating.
         seed_src = f"{session_id}|rev={int(model_revision)}|stride={stride}|{','.join(channels)}".encode("utf-8")
@@ -60093,6 +63618,1157 @@ def _webui_worker_main(
         out = ", ".join(items)
         return out[:280]
 
+
+    # -----------------------------------------------------------------------
+    # Live 3D preview channel. A long RPC (run_all, agent tasks) blocks this worker, so
+    # previews are published to disk (manifest JSON + .geom files + an optional host-render
+    # frame) and the HTTP server serves them without an RPC (/api/live/preview, /api/live/frame).
+    # -----------------------------------------------------------------------
+    def _live_env_float(key: str, default: float) -> float:
+        try:
+            v = float(str(os.environ.get(key, "") or "").strip() or default)
+            return v if math.isfinite(v) and v >= 0 else float(default)
+        except Exception:
+            return float(default)
+
+    _live_preview_state: Dict[str, Any] = {
+        "enabled": str(os.environ.get("TCAD_LIVE_PREVIEW", "1") or "1").strip().lower() not in {"0", "false", "no", "off"},
+        "always": str(os.environ.get("TCAD_LIVE_PREVIEW", "") or "").strip().lower() == "always",
+        "seq": 0,
+        "last_ts": 0.0,
+        "last_cost": 0.0,
+        "min_interval_s": _live_env_float("TCAD_LIVE_PREVIEW_MIN_S", 1.0),
+        "face_limit": 32000,
+        "gbuf_payload": None,
+        "busy": False,
+    }
+
+    def _live_preview_publish(reason: str = "", *, step_index: Optional[int] = None, step_name: str = "", force: bool = False) -> bool:
+        """Publish the current structure for live viewing (throttled).
+
+        The next publish waits max(min_interval, 3 x cost of the last publish), so preview
+        extraction takes at most about a quarter of the run time on large domains.
+        """
+        st = _live_preview_state
+        if not st.get("enabled") or st.get("busy"):
+            return False
+        now = time.time()
+        # Publish only while a browser polls /api/live/preview (the HTTP server touches this
+        # marker), so runs without a viewer pay nothing. TCAD_LIVE_PREVIEW=always disables the gate.
+        if not st.get("always"):
+            try:
+                if Path(paths["live_watch"]).stat().st_mtime < now - 6.0:
+                    return False
+            except Exception:
+                return False
+        gap = max(float(st.get("min_interval_s") or 0.0), 3.0 * float(st.get("last_cost") or 0.0))
+        if not force and (now - float(st.get("last_ts") or 0.0)) < gap:
+            return False
+        st["busy"] = True
+        t0 = time.time()
+        try:
+            manifest = _prepare_preview(face_limit=int(st.get("face_limit") or 32000), mode="solid")
+            frame: Optional[Dict[str, Any]] = None
+            gp = st.get("gbuf_payload")
+            if isinstance(gp, dict) and gp:
+                try:
+                    r = _render_gbuffer(dict(gp, _accept_gzip=True))
+                    data = r.get("data") if isinstance(r, dict) and r.get("ok") else None
+                    if isinstance(data, (bytes, bytearray)) and data:
+                        fp = Path(paths["live_frame"])
+                        tmp = fp.with_suffix(".tmp")
+                        tmp.write_bytes(bytes(data))
+                        tmp.replace(fp)
+                        frame = {
+                            "mode": str(gp.get("mode") or "solid"),
+                            "rev": int(model_revision),
+                            "bytes": int(len(data)),
+                            "encoding": str(r.get("encoding") or ""),
+                            "content_type": str(r.get("content_type") or "application/octet-stream"),
+                        }
+                except Exception:
+                    frame = None
+            st["seq"] = int(st.get("seq") or 0) + 1
+            blob = {
+                "seq": int(st["seq"]),
+                "rev": int(model_revision),
+                "ts": float(time.time()),
+                "reason": str(reason or "")[:120],
+                "step_index": (int(step_index) if step_index is not None else None),
+                "step_name": str(step_name or "")[:80],
+                "manifest": manifest,
+                "frame": frame,
+            }
+            fp = Path(paths["live_preview"])
+            tmp = fp.with_suffix(".tmp")
+            tmp.write_text(json.dumps(blob, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(fp)
+            return True
+        except Exception:
+            return False
+        finally:
+            st["busy"] = False
+            st["last_cost"] = float(time.time() - t0)
+            st["last_ts"] = float(time.time())
+
+    # -----------------------------------------------------------------------
+    # Native tool-call agent (TcadAgentLoop) over this session's recipe and model.
+    # The agent edits a draft copy of the recipe; run tools execute the draft on the model
+    # (with live preview); the result becomes the pending proposal or is committed.
+    # -----------------------------------------------------------------------
+    _TAK_STEP_ALIASES = {
+        "init": "Initialize Wafer", "wafer": "Initialize Wafer", "substrate": "Initialize Wafer",
+        "resist": "Spin Resist", "spin": "Spin Resist", "spincoat": "Spin Resist", "coat": "Spin Resist",
+        "exposure": "Mask Exposure", "expose": "Mask Exposure", "litho": "Mask Exposure", "lithography": "Mask Exposure",
+        "peb": "Post-Exposure Bake", "bake": "Post-Exposure Bake",
+        "develop": "Resist Develop", "dev": "Resist Develop",
+        "deposit": "Deposition", "dep": "Deposition", "cvd": "Deposition", "ald": "Deposition", "pvd": "Deposition",
+        "epi": "Selective Epitaxy", "epitaxy": "Selective Epitaxy",
+        "polish": "CMP", "planarize": "CMP",
+        "implant": "Ion Implant", "implantation": "Ion Implant",
+        "rta": "Anneal", "oxidation": "Oxidation/Nitridation", "nitridation": "Oxidation/Nitridation", "oxide": "Oxidation/Nitridation",
+    }
+
+    def _tak_step_type(raw: Any) -> str:
+        name = str(raw or "").strip()
+        if name in PROCESS_STEP_FACTORIES:
+            return name
+        key = re.sub(r"[^a-z0-9]+", "", name.lower())
+        for k in PROCESS_STEP_FACTORIES:
+            if re.sub(r"[^a-z0-9]+", "", k.lower()) == key:
+                return k
+        return _TAK_STEP_ALIASES.get(key, "")
+
+    def _tak_mat_id(raw: Any) -> Optional[int]:
+        if isinstance(raw, (int, np.integer)) and not isinstance(raw, bool):
+            return int(raw)
+        s = str(raw or "").strip()
+        if not s:
+            return None
+        if s.isdigit():
+            return int(s)
+        low = s.lower()
+        for mid, mat in material_db.items():
+            if str(mat.name).lower() == low:
+                return int(mid)
+        for mid, mat in material_db.items():
+            if low in str(mat.name).lower():
+                return int(mid)
+        return None
+
+    def _tak_mat_name(mid: int) -> str:
+        if int(mid) == 0:
+            return "void"
+        try:
+            return str(material_db.material(int(mid)).name)
+        except Exception:
+            return f"mat_{int(mid)}"
+
+    def _tak_clone_step(st0: ProcessStep) -> ProcessStep:
+        st2 = PROCESS_STEP_FACTORIES[st0.name](material_db)
+        st2.params = copy.deepcopy(dict(st0.params))
+        st2.enabled = bool(st0.enabled)
+        for attr in ("group", "loop"):
+            try:
+                setattr(st2, attr, getattr(st0, attr, ""))
+            except Exception:
+                pass
+        if isinstance(st0, ExposureStep) and isinstance(st2, ExposureStep):
+            st2.custom_mask = getattr(st0, "custom_mask", None)
+            st2.image_mask = getattr(st0, "image_mask", None)
+        return st2
+
+    _TAK_EXTRA_PARAM_KEYS = {"selectivity_pairs", "selectivity", "mask_ai_trace", "mask_name", "mask_mode", "mask_file"}
+    # Kept at defaults for the agent by _agent_sanitize_step_params (existing safety rule).
+    _TAK_LOCKED_EXPOSURE_KEYS = {
+        "wavelength", "na", "sigma", "focus", "opc_enable", "opc_mode", "opc_bias_nm", "opc_max_pixels",
+        "opc_cd_limit", "opc_apply_to_custom",
+    }
+
+    def _tak_set_params(st: ProcessStep, params: Any) -> Tuple[Dict[str, Any], List[str]]:
+        """Type-check params against the step's ParameterSpecs (clamp ranges, match enums)."""
+        applied: Dict[str, Any] = {}
+        warns: List[str] = []
+        if not isinstance(params, dict):
+            return applied, (["params must be an object"] if params not in (None, "") else [])
+        for _pass in range(2):  # specs can depend on other params (e.g. an etch mode); apply twice
+            specs = {sp.key: sp for sp in st.parameter_specs()}
+            for k, v in params.items():
+                key = str(k)
+                if key in applied and _pass == 1:
+                    continue
+                sp = specs.get(key)
+                if sp is None:
+                    if key in _TAK_EXTRA_PARAM_KEYS:
+                        st.params[key] = v
+                        applied[key] = v
+                    elif _pass == 1:
+                        warns.append(f"unknown param {key!r} for {st.name} (valid: {', '.join(sorted(specs))[:400]})")
+                    continue
+                try:
+                    if sp.type in {"float", "int"}:
+                        x = float(v)
+                        if not math.isfinite(x):
+                            raise ValueError("not finite")
+                        lo = sp.minimum
+                        hi = sp.maximum
+                        if lo is not None and x < float(lo):
+                            warns.append(f"{key}={x:g} below minimum {lo:g}; clamped")
+                            x = float(lo)
+                        if hi is not None and x > float(hi):
+                            warns.append(f"{key}={x:g} above maximum {hi:g}; clamped")
+                            x = float(hi)
+                        val: Any = int(round(x)) if sp.type == "int" else float(x)
+                    elif sp.type == "bool":
+                        val = v if isinstance(v, bool) else str(v).strip().lower() in {"1", "true", "yes", "on", "y"}
+                    elif sp.type == "enum":
+                        choices = list(sp.choices or [])
+                        val = None
+                        for cv, lab in choices:
+                            if v == cv or str(v).strip().lower() in {str(cv).strip().lower(), str(lab).strip().lower()}:
+                                val = cv
+                                break
+                        if val is None:
+                            if _pass == 1:
+                                warns.append(f"{key}={v!r} is not a valid choice; use one of {[c[0] for c in choices][:40]}")
+                            continue
+                    else:
+                        val = v if isinstance(v, (list, dict)) else str(v)
+                except Exception as exc:
+                    if _pass == 1:
+                        warns.append(f"{key}={v!r}: {exc}")
+                    continue
+                st.params[key] = val
+                applied[key] = val
+        pre = {k: copy.deepcopy(st.params.get(k)) for k in applied}
+        san: List[str] = []
+        try:
+            san.extend(str(w) for w in (_agent_sanitize_step_params(st) or []))
+        except Exception:
+            pass
+        try:
+            san.extend(str(w) for w in (_normalize_step_material_params(st, material_db, admin_cfg) or []))
+        except Exception:
+            pass
+        # Report what the step really holds: sanitizers may lock keys back to their defaults
+        # (Mask Exposure optics/OPC) or normalize values (material names -> ids).
+        reverted: List[str] = []
+        for k in list(applied):
+            if st.params.get(k) == pre.get(k):
+                continue
+            if any(f".{k}: locked" in w for w in san):
+                applied.pop(k, None)
+                reverted.append(k)
+            else:
+                applied[k] = st.params.get(k)
+        if reverted:
+            warns.insert(0, f"NOT applied, locked to defaults for the agent: {', '.join(sorted(reverted))}")
+        warns.extend(w for w in san if ": locked" not in w)
+        return applied, warns[:16]
+
+    def _tak_param_brief(st: ProcessStep, *, full: bool = False) -> Dict[str, Any]:
+        keys = [sp.key for sp in st.parameter_specs()]
+        out: Dict[str, Any] = {}
+        for k in keys + [k for k in ("selectivity_pairs", "mask_name") if k in st.params]:
+            if k not in st.params:
+                continue
+            v = st.params.get(k)
+            if k == "mask_file" and v:
+                v = Path(str(v)).name
+            if isinstance(v, float):
+                v = float(f"{v:.6g}")
+            if not full:
+                s = json.dumps(v, ensure_ascii=False, default=str)
+                if len(s) > 80:
+                    continue
+            out[k] = v
+        return out
+
+    def _tak_mask_state(st: ProcessStep) -> str:
+        if not isinstance(st, ExposureStep):
+            return ""
+        if getattr(st, "image_mask", None) is not None or getattr(st, "custom_mask", None) is not None:
+            return "attached"
+        mf = str(st.params.get("mask_file", "") or "").strip()
+        if mf:
+            return "file" if Path(mf).expanduser().exists() else "missing_file"
+        return "none (procedural pattern; call design_mask)"
+
+    def _tak_domain_info() -> Dict[str, Any]:
+        gs = [int(v) for v in model.grid_shape]
+        vox = float(model.voxel_size_nm)
+        info: Dict[str, Any] = {
+            "grid_shape": gs,
+            "voxel_nm": vox,
+            "size_nm": [round(gs[0] * vox, 3), round(gs[1] * vox, 3), round(gs[2] * vox, 3)],
+            "lateral_origin": "x,y in nm from the domain centre (x in [-Lx/2, Lx/2]); z in nm up from the wafer bottom",
+        }
+        try:
+            ki = model.kernel_info()
+            info["kernel"] = ki.get("kernel")
+            if ki.get("view_shape"):
+                info["view_shape"] = ki.get("view_shape")
+                info["view_voxel_nm"] = ki.get("view_voxel_nm")
+        except Exception:
+            info["kernel"] = "dense"
+        return info
+
+    def _tak_metrics_brief() -> Dict[str, Any]:
+        try:
+            m = _agent_flow_metrics_summary()
+        except Exception as exc:
+            return {"error": f"metrics failed: {exc}"}
+        keep = (
+            "height_mean_nm", "height_min_nm", "height_max_nm", "height_rms_nm", "top_material_names",
+            "open_fraction", "open_cd_nm_p50", "open_pitch_nm_p50", "closed_cd_nm_p50", "fin_width_nm_p50",
+            "hole_diameter_nm_p50", "open_component_count", "material_layer_summary",
+        )
+        out: Dict[str, Any] = {}
+        for k in keep:
+            v = m.get(k)
+            if v is None or v == {} or v == []:
+                continue
+            out[k] = round(v, 3) if isinstance(v, float) else v
+        try:
+            out["materials"] = [
+                {"material": r.get("material"), "volume_um3": r.get("volume_um3"), "size_um": r.get("size_um")}
+                for r in (m.get("materials_top") or [])[:10]
+            ]
+        except Exception:
+            pass
+        return out
+
+    def _tak_column_stack(x_nm: float, y_nm: float) -> List[Dict[str, Any]]:
+        vm = model.view_model() if hasattr(model, "view_model") else model
+        vx = float(getattr(model, "view_voxel_nm", model.voxel_size_nm))
+        nxv, nyv = int(vm.grid.shape[0]), int(vm.grid.shape[1])
+        xi = int(np.clip(math.floor((float(x_nm) + 0.5 * nxv * vx) / vx), 0, nxv - 1))
+        yi = int(np.clip(math.floor((float(y_nm) + 0.5 * nyv * vx) / vx), 0, nyv - 1))
+        segs = model.measure_column_stack(xi, yi, include_void=False, max_segments=24)
+        return [
+            {"material": s.get("material"), "z0_nm": round(float(s.get("z0_nm", 0.0)), 2), "z1_nm": round(float(s.get("z1_nm", 0.0)), 2)}
+            for s in segs
+        ]
+
+    def _tak_cross_section(axis: str, offset_nm: float, samples: int) -> Dict[str, Any]:
+        """Layer stacks sampled along a line; neighbouring samples with equal stacks are merged."""
+        ax = str(axis or "X").strip().upper()[:1]
+        gs = model.grid_shape
+        vox = float(model.voxel_size_nm)
+        n_line = int(gs[0] if ax == "X" else gs[1])
+        half = 0.5 * n_line * vox
+        samples = int(max(4, min(96, samples)))
+        pos = [(-half + (k + 0.5) * (2.0 * half / samples)) for k in range(samples)]
+        rows: List[Dict[str, Any]] = []
+        for p in pos:
+            stack = _tak_column_stack(p, offset_nm) if ax == "X" else _tak_column_stack(offset_nm, p)
+            key = json.dumps([(s["material"], round(s["z0_nm"]), round(s["z1_nm"])) for s in stack])
+            if rows and rows[-1]["_key"] == key:
+                rows[-1]["to_nm"] = round(p, 1)
+                continue
+            rows.append({"_key": key, "from_nm": round(p, 1), "to_nm": round(p, 1), "stack": stack})
+        for r in rows:
+            r.pop("_key", None)
+        return {
+            "axis": ax,
+            "line": f"{'x' if ax == 'X' else 'y'} from {-half:.1f} to {half:.1f} nm at {'y' if ax == 'X' else 'x'}={float(offset_nm):.1f} nm",
+            "segments": rows[:40],
+        }
+
+    def _tak_render_mask(shapes: List[Any], background: Any, invert: bool) -> Tuple[np.ndarray, float]:
+        """Rasterize nm shapes (centre origin) into a [x, y] mask at the declared lateral grid."""
+        nx, ny = model.lateral_shape()
+        vox = float(model.voxel_size_nm)
+        scale = max(1.0, max(nx, ny) / 4096.0)
+        w = int(max(4, round(nx / scale)))
+        h = int(max(4, round(ny / scale)))
+        pitch = float(nx * vox / w)
+
+        def conv(obj: Any) -> Any:
+            if isinstance(obj, dict):
+                out: Dict[str, Any] = {}
+                for k, v in obj.items():
+                    ks = str(k)
+                    if ks in {"points_nm", "pts_nm"} and isinstance(v, list):
+                        out["points"] = [[float(p[0]) / pitch, float(p[1]) / pitch] for p in v if isinstance(p, (list, tuple)) and len(p) >= 2]
+                    elif ks.endswith("_nm") and isinstance(v, (int, float)) and not isinstance(v, bool):
+                        out[ks[:-3] + "_px"] = float(v) / pitch
+                    else:
+                        out[ks] = conv(v)
+                return out
+            if isinstance(obj, list):
+                return [conv(v) for v in obj]
+            return obj
+
+        ops: List[Dict[str, Any]] = []
+        for sh in (shapes or [])[:256]:
+            if not isinstance(sh, dict):
+                continue
+            sh2 = conv(sh)
+            op = str(sh2.pop("op", "add") or "add").strip().lower()
+            if op in {"dilate", "erode", "grow", "shrink", "open", "close", "invert", "clear"}:
+                ops.append({"op": op, **{k: v for k, v in sh2.items() if k in {"radius_px", "r", "radius"}}})
+            else:
+                if "type" not in sh2 and "kind" in sh2:
+                    sh2["type"] = sh2.pop("kind")
+                ops.append({"op": op, "shape": sh2})
+        bg = 1 if str(background).strip().lower() in {"1", "true", "clear", "open", "bright", "white"} else 0
+        spec = {"ops": ops, "background": bg, "invert": bool(invert)}
+        m_yx = _mask_designer_render_spec(spec=spec, width=w, height=h)
+        return np.ascontiguousarray(m_yx.T).astype(bool, copy=False), pitch
+
+    def _tak_native_task(
+        kind: str,
+        cfg: Dict[str, Any],
+        prog: Dict[str, Any],
+        *,
+        msg_in: str,
+        auto_apply: bool,
+        rounds: int = 2,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """One native agent task (chat / iterate / refine) over a draft copy of the recipe."""
+        payload = payload if isinstance(payload, dict) else {}
+        a = _agent_get_state(create=True)
+        draft: List[ProcessStep] = [_tak_clone_step(s) for s in steps]
+        meta0 = a.get("step_meta") if isinstance(a.get("step_meta"), list) else []
+        meta: List[Optional[Dict[str, Any]]] = [
+            (dict(meta0[i]) if i < len(meta0) and isinstance(meta0[i], dict) else None) for i in range(len(draft))
+        ]
+
+        def _sig(lst: List[ProcessStep]) -> str:
+            h = hashlib.blake2s(digest_size=16)
+            for st in lst:
+                try:
+                    h.update(str(_step_exec_signature(st)).encode("utf-8", "ignore"))
+                except Exception:
+                    h.update(json.dumps([st.name, bool(st.enabled), st.params], sort_keys=True, default=str).encode("utf-8", "ignore"))
+                h.update(b"|")
+            return h.hexdigest()
+
+        base_sig = _sig(steps)
+        todo = TakTodoManager()
+        budget_default = (int(rounds) + 1) if kind in {"iterate", "refine"} else 3
+        try:
+            run_budget = int(payload.get("run_budget", budget_default))
+        except Exception:
+            run_budget = budget_default
+        T: Dict[str, Any] = {
+            "runs": 0,
+            "run_budget": int(max(0, min(12, run_budget))),
+            "undo_pushed": False,
+            "last_run": None,
+            "warnings": [],
+            "ran_sig": "",
+        }
+        cancel_path = Path(paths["agent_cancel"])
+        try:
+            cancel_path.unlink()
+        except Exception:
+            pass
+
+        def _cancelled() -> bool:
+            try:
+                return cancel_path.exists()
+            except Exception:
+                return False
+
+        def _draft_event(text: str) -> None:
+            try:
+                _agent_progress_event(
+                    prog, cfg, stage="proposal_draft", kind="draft", text=text,
+                    draft={"steps": [_webui_serialize_step(s) for s in draft], "step_meta": meta},
+                )
+            except Exception:
+                pass
+
+        def _idx(v: Any, *, allow_end: bool = False) -> int:
+            try:
+                i = int(v)
+            except Exception:
+                raise ValueError(f"index must be an integer, got {v!r}")
+            hi = len(draft) if allow_end else len(draft) - 1
+            if i < 0 or i > hi:
+                raise ValueError(f"index {i} out of range 0..{hi} (draft has {len(draft)} steps)")
+            return i
+
+        def _brief(i: int) -> Dict[str, Any]:
+            st = draft[i]
+            row: Dict[str, Any] = {"index": i, "type": st.name, "enabled": bool(st.enabled), "params": _tak_param_brief(st)}
+            ms = _tak_mask_state(st)
+            if ms:
+                row["mask"] = ms
+            if i < len(meta) and isinstance(meta[i], dict) and meta[i].get("purpose"):
+                row["purpose"] = str(meta[i].get("purpose"))[:160]
+            return row
+
+        def _set_purpose(i: int, purpose: Any) -> None:
+            if purpose is None:
+                return
+            txt = str(purpose).strip()[:240]
+            m = dict(meta[i]) if isinstance(meta[i], dict) else {}
+            m["purpose"] = txt
+            meta[i] = m
+
+        # ---- recipe tools -------------------------------------------------
+        def t_get_state(args: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                "ok": True,
+                "domain": _tak_domain_info(),
+                "materials": [str(m.name) for mid, m in material_db.items() if material_db.is_enabled(int(mid))],
+                "draft_recipe": [_brief(i) for i in range(len(draft))],
+                "draft_changed": _sig(draft) != base_sig,
+                "runs_used": int(T["runs"]),
+                "run_budget": int(T["run_budget"]),
+                "last_run": T["last_run"],
+                "todo": todo.render(),
+                "summary": f"{len(draft)} draft steps; runs {T['runs']}/{T['run_budget']}",
+            }
+
+        def t_get_step_schema(args: Dict[str, Any]) -> Dict[str, Any]:
+            nm = _tak_step_type(args.get("step_type"))
+            if not nm:
+                return {"ok": False, "error": f"unknown step_type {args.get('step_type')!r}; valid: {sorted(PROCESS_STEP_FACTORIES)}"}
+            rows = []
+            for sp in _agent_step_schema().get(nm, []):
+                r = {k: sp.get(k) for k in ("key", "type", "default", "minimum", "maximum", "units") if sp.get(k) not in (None, "")}
+                if nm == "Mask Exposure" and str(sp.get("key") or "") in _TAK_LOCKED_EXPOSURE_KEYS:
+                    r["locked"] = True
+                if sp.get("choices"):
+                    r["choices"] = [c[0] for c in sp["choices"]][:40]
+                if sp.get("tooltip"):
+                    r["tooltip"] = str(sp["tooltip"])[:160]
+                rows.append(r)
+            return {"ok": True, "step_type": nm, "params": rows, "summary": f"{nm}: {len(rows)} params"}
+
+        def t_get_step(args: Dict[str, Any]) -> Dict[str, Any]:
+            i = _idx(args.get("index"))
+            row = _brief(i)
+            row["params"] = _tak_param_brief(draft[i], full=True)
+            row.pop("params_brief", None)
+            return {"ok": True, **row, "summary": f"step {i}: {draft[i].name}"}
+
+        def t_add_step(args: Dict[str, Any]) -> Dict[str, Any]:
+            nm = _tak_step_type(args.get("step_type"))
+            if not nm:
+                return {"ok": False, "error": f"unknown step_type {args.get('step_type')!r}; valid: {sorted(PROCESS_STEP_FACTORIES)}"}
+            i = _idx(args.get("index", len(draft)), allow_end=True) if args.get("index") is not None else len(draft)
+            st = PROCESS_STEP_FACTORIES[nm](material_db)
+            try:
+                _webui_apply_admin_step_defaults(st, admin_cfg)
+            except Exception:
+                pass
+            applied, warns = _tak_set_params(st, args.get("params") or {})
+            if args.get("enabled") is not None:
+                st.enabled = bool(args.get("enabled"))
+            draft.insert(i, st)
+            meta.insert(i, None)
+            _set_purpose(i, args.get("purpose"))
+            _draft_event(f"Draft: added {nm} at {i + 1}.")
+            out = {"ok": True, "index": i, "warnings": warns, "step": _brief(i), "summary": f"added {nm} at index {i}"}
+            if isinstance(st, ExposureStep):
+                out["next"] = "Attach a mask with design_mask(step_index=%d, ...)." % i
+            return out
+
+        def t_update_step(args: Dict[str, Any]) -> Dict[str, Any]:
+            i = _idx(args.get("index"))
+            st = draft[i]
+            applied, warns = _tak_set_params(st, args.get("params") or {})
+            if args.get("enabled") is not None:
+                st.enabled = bool(args.get("enabled"))
+            _set_purpose(i, args.get("purpose"))
+            _draft_event(f"Draft: updated step {i + 1} ({st.name}).")
+            return {"ok": True, "index": i, "applied": applied, "warnings": warns, "step": _brief(i), "summary": f"step {i} {st.name}: {sorted(applied)}"}
+
+        def t_remove_step(args: Dict[str, Any]) -> Dict[str, Any]:
+            i = _idx(args.get("index"))
+            st = draft.pop(i)
+            meta.pop(i)
+            _draft_event(f"Draft: removed step {i + 1} ({st.name}).")
+            return {"ok": True, "removed": st.name, "steps": len(draft), "summary": f"removed {st.name} at {i}"}
+
+        def t_move_step(args: Dict[str, Any]) -> Dict[str, Any]:
+            i = _idx(args.get("from_index"))
+            j = _idx(args.get("to_index"))
+            st = draft.pop(i)
+            mt = meta.pop(i)
+            draft.insert(j, st)
+            meta.insert(j, mt)
+            _draft_event(f"Draft: moved {st.name} {i + 1} -> {j + 1}.")
+            return {"ok": True, "order": [s.name for s in draft], "summary": f"moved {st.name} {i}->{j}"}
+
+        def t_set_recipe(args: Dict[str, Any]) -> Dict[str, Any]:
+            rows = args.get("steps", args.get("recipe", args.get("flow")))
+            if not isinstance(rows, list) or not rows:
+                hint = (" This call looks like a single step: wrap the whole flow as {\"steps\": [...]}, or use add_step."
+                        if (args.get("step_type") or args.get("type")) else "")
+                return {"ok": False, "error": "steps must be a non-empty array of {step_type, params, purpose}." + hint}
+            new_steps: List[ProcessStep] = []
+            new_meta: List[Optional[Dict[str, Any]]] = []
+            problems: List[str] = []
+            for k, row in enumerate(rows[:120]):
+                if not isinstance(row, dict):
+                    problems.append(f"step {k}: not an object")
+                    continue
+                nm = _tak_step_type(row.get("step_type") or row.get("type") or row.get("name"))
+                if not nm:
+                    problems.append(f"step {k}: unknown step_type {row.get('step_type')!r}")
+                    continue
+                st = PROCESS_STEP_FACTORIES[nm](material_db)
+                try:
+                    _webui_apply_admin_step_defaults(st, admin_cfg)
+                except Exception:
+                    pass
+                _, warns = _tak_set_params(st, row.get("params") or {})
+                if row.get("enabled") is not None:
+                    st.enabled = bool(row.get("enabled"))
+                problems.extend(f"step {len(new_steps)} {nm}: {w}" for w in warns)
+                new_steps.append(st)
+                pur = str(row.get("purpose") or "").strip()[:240]
+                new_meta.append({"purpose": pur} if pur else None)
+            if not new_steps:
+                return {"ok": False, "error": "no valid steps", "problems": problems[:20]}
+            draft[:] = new_steps
+            meta[:] = new_meta
+            _draft_event(f"Draft: recipe replaced ({len(draft)} steps).")
+            need_mask = [i for i, s in enumerate(draft) if isinstance(s, ExposureStep)]
+            return {
+                "ok": True,
+                "warnings": problems[:24],
+                "steps": [_brief(i) for i in range(len(draft))],
+                "next": (f"Attach masks to Mask Exposure steps {need_mask} with design_mask." if need_mask else ""),
+                "summary": f"recipe set: {len(draft)} steps",
+            }
+
+        # ---- mask tool ------------------------------------------------------
+        def t_design_mask(args: Dict[str, Any]) -> Dict[str, Any]:
+            i = _idx(args.get("step_index"))
+            st = draft[i]
+            if not isinstance(st, ExposureStep):
+                return {"ok": False, "error": f"step {i} is {st.name}, not Mask Exposure"}
+            shapes = args.get("shapes")
+            prompt = str(args.get("prompt") or "").strip()
+            name = _webui_safe_filename(str(args.get("name") or f"agent_step{i}"))[:60] or f"agent_step{i}"
+            up = Path(paths["uploads_dir"])
+            up.mkdir(parents=True, exist_ok=True)
+            if isinstance(shapes, list) and shapes:
+                mask_xy, pitch = _tak_render_mask(shapes, args.get("background", "dark"), bool(args.get("invert", False)))
+                hid = hashlib.sha1(json.dumps(shapes, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:10]
+                fpath = up / f"agentmask_{Path(name).stem}_{hid}.png"
+                mpl_image.imsave(str(fpath), (mask_xy.astype(np.uint8) * 255), cmap="gray", vmin=0, vmax=255)
+                st.params["mask_mode"] = "Custom"
+                st.params["mask_file"] = str(fpath)
+                st.params["mask_name"] = Path(name).stem
+                st.params.pop("mask_ai_trace", None)
+                st.custom_mask = None
+                st.image_mask = mask_xy
+                source = "shapes"
+            elif prompt:
+                sma = SmartMaskAgent(
+                    model=model, material_db=material_db, steps=draft, step_index=int(i), paths=paths, cfg=cfg,
+                    llm_ready=bool(_agent_llm_ready(cfg)), ui_state=current_ui_state if isinstance(current_ui_state, dict) else None,
+                )
+                res = int(max(64, min(1024, int(args.get("resolution") or 256))))
+                out = sma.run(prompt=prompt, resolution=res, name_hint=name, simulate_full=False)
+                mf = str(out.get("mask_file", "") or "") if isinstance(out, dict) else ""
+                mask = out.get("mask") if isinstance(out, dict) else None
+                if not mf or not isinstance(mask, np.ndarray) or not mask.size:
+                    return {"ok": False, "error": "Mask Designer returned no mask; describe the geometry with `shapes` instead"}
+                st.params["mask_mode"] = "Custom"
+                st.params["mask_file"] = mf
+                st.params["mask_name"] = str(out.get("mask_name") or name)
+                if isinstance(out.get("trace"), dict) and out.get("trace"):
+                    st.params["mask_ai_trace"] = out.get("trace")
+                st.custom_mask = None
+                st.image_mask = mask.astype(bool, copy=False)
+                mask_xy = st.image_mask
+                pitch = float(model.lateral_shape()[0] * model.voxel_size_nm / max(1, mask_xy.shape[0]))
+                source = "mask_designer"
+            else:
+                return {"ok": False, "error": "give `shapes` (geometry in nm) or `prompt` (natural-language mask request)"}
+            fill = float(np.mean(mask_xy)) if mask_xy.size else 0.0
+            try:
+                feat = _agent_open_mask_feature_metrics(mask_xy, pitch, max_lines=48)
+            except Exception:
+                feat = {}
+            feat = {k: (round(v, 2) if isinstance(v, float) else v) for k, v in (feat or {}).items() if k in {"cd_axis", "cd_nm_p10", "cd_nm_p50", "cd_nm_p90", "pitch_nm_p50"}}
+            _draft_event(f"Draft: mask for step {i + 1} ({source}, open fraction {fill:.3f}).")
+            warn = ""
+            if fill < 1e-3 or fill > 0.999:
+                warn = "mask is (almost) uniform; check shapes, units (nm) and the centre origin"
+            return {
+                "ok": True, "step_index": i, "source": source, "mask_file": Path(str(st.params.get("mask_file"))).name,
+                "mask_px": [int(mask_xy.shape[0]), int(mask_xy.shape[1])], "pixel_nm": round(pitch, 4),
+                "open_fraction": round(fill, 4), "features": feat, "warning": warn,
+                "summary": f"mask step {i}: open {fill:.3f} {feat.get('cd_nm_p50', '')}",
+            }
+
+        # ---- run / measure tools -------------------------------------------
+        def t_run_recipe(args: Dict[str, Any]) -> Dict[str, Any]:
+            if not draft:
+                return {"ok": False, "error": "draft recipe is empty"}
+            if int(T["runs"]) >= int(T["run_budget"]):
+                return {
+                    "ok": False,
+                    "error": f"run budget used up ({T['runs']}/{T['run_budget']}). Finish with the current result, "
+                    "or describe the remaining changes in finish(summary=...).",
+                }
+            upto = args.get("upto_index")
+            upto_i = len(draft) - 1 if upto in (None, "", -1, "-1") else _idx(upto)
+            prep_warn: List[str] = []
+            for st in draft[: upto_i + 1]:
+                if isinstance(st, ExposureStep) and st.enabled:
+                    for fn in (_webui_localize_exposure_mask_file,):
+                        try:
+                            prep_warn.extend(str(w) for w in (fn(st) or []))
+                        except Exception:
+                            pass
+                    if getattr(st, "image_mask", None) is None and getattr(st, "custom_mask", None) is None:
+                        try:
+                            prep_warn.extend(
+                                str(w) for w in (_webui_ensure_exposure_mask_file_via_mask_designer(st, reason="agent_native_run") or [])
+                            )
+                        except Exception as exc:
+                            prep_warn.append(f"mask preparation failed: {exc}")
+            if not T["undo_pushed"]:
+                try:
+                    _push_undo()
+                except Exception:
+                    pass
+                T["undo_pushed"] = True
+            T["runs"] = int(T["runs"]) + 1
+            _agent_progress_event(
+                prog, cfg, stage="process_run_recipe", kind="status",
+                text=f"Running draft steps 1..{upto_i + 1} (run {T['runs']}/{T['run_budget']}); the 3D view updates live.",
+            )
+            try:
+                h0 = len(model.history)
+            except Exception:
+                h0 = 0
+            orig_steps = list(steps)
+            orig_meta = a.get("step_meta")
+            t0 = time.time()
+            err = ""
+            try:
+                steps[:] = draft
+                a["step_meta"] = list(meta)
+                _run_recipe_incremental(int(upto_i), autosave_note="agent run")
+            except Exception as exc:
+                err = f"{type(exc).__name__}: {exc}"
+            finally:
+                steps[:] = orig_steps
+                a["step_meta"] = orig_meta
+            dt = time.time() - t0
+            T["ran_sig"] = _sig(draft[: upto_i + 1]) + f":{upto_i}"
+            try:
+                _live_preview_publish("agent run done", step_index=int(upto_i), step_name=draft[upto_i].name, force=True)
+            except Exception:
+                pass
+            try:
+                hist = list(model.history)
+                new_lines = hist[h0:] if len(hist) > h0 else hist[-30:]
+            except Exception:
+                new_lines = []
+            bad = [ln for ln in new_lines if re.search(r"(?i)\b(error|failed|warning|warn|invalid|skipp)", str(ln))]
+            metrics = _tak_metrics_brief()
+            T["last_run"] = {"upto_index": int(upto_i), "seconds": round(dt, 2), "error": err, "metrics": metrics}
+            _agent_progress_event(
+                prog, cfg, stage="measurement", kind="status",
+                text=(f"Run finished in {dt:.1f} s." if not err else f"Run failed after {dt:.1f} s: {err[:200]}"),
+            )
+            out: Dict[str, Any] = {
+                "ok": not err,
+                "upto_index": int(upto_i),
+                "seconds": round(dt, 2),
+                "metrics": metrics,
+                "log_issues": [str(x)[:240] for x in bad[-14:]],
+                "log_tail": [str(x)[:200] for x in new_lines[-8:]],
+                "warnings": prep_warn[:12],
+                "runs_left": int(T["run_budget"]) - int(T["runs"]),
+                "summary": (f"ran 0..{upto_i} in {dt:.1f}s" if not err else f"run failed: {err[:160]}"),
+            }
+            if err:
+                out["error"] = err
+            return out
+
+        def t_measure(args: Dict[str, Any]) -> Dict[str, Any]:
+            kind_m = str(args.get("kind") or "summary").strip().lower()
+            if kind_m in {"summary", "metrics", "flow"}:
+                return {"ok": True, "kind": "summary", "metrics": _tak_metrics_brief(), "summary": "flow metrics"}
+            if kind_m in {"column", "profile", "stack", "point"}:
+                x = float(args.get("x_nm") or 0.0)
+                y = float(args.get("y_nm") or 0.0)
+                stack = _tak_column_stack(x, y)
+                return {"ok": True, "kind": "column", "x_nm": x, "y_nm": y, "stack_bottom_to_top": stack, "summary": f"column ({x:.0f},{y:.0f}): {len(stack)} layers"}
+            if kind_m in {"cross_section", "xsection", "section", "line"}:
+                cs = _tak_cross_section(str(args.get("axis") or "X"), float(args.get("offset_nm") or 0.0), int(args.get("samples") or 48))
+                return {"ok": True, "kind": "cross_section", **cs, "summary": f"{cs['line']}: {len(cs['segments'])} segments"}
+            if kind_m in {"cd", "nprobe", "critical_dimension", "sidewall"}:
+                mid = _tak_mat_id(args.get("material")) if args.get("material") not in (None, "") else 0
+                if mid is None:
+                    return {"ok": False, "error": f"unknown material {args.get('material')!r}"}
+                ax = str(args.get("axis") or "").strip().upper()[:1] or None
+                vm = model.view_model() if hasattr(model, "view_model") else model
+                res = nprobe_geometric_analyzer(vm, target_material_id=int(mid), axis=ax, max_lines=48) or {}
+                keep = {}
+                for k, v in res.items():
+                    if isinstance(v, (int, float, str, bool)):
+                        keep[k] = round(v, 3) if isinstance(v, float) else v
+                    elif isinstance(v, list) and len(json.dumps(v, default=str)) <= 600:
+                        keep[k] = v
+                return {"ok": bool(keep), "kind": "cd", "material": _tak_mat_name(int(mid)), "probe": keep,
+                        "error": ("" if keep else "no measurable features for this material"), "summary": f"cd probe {_tak_mat_name(int(mid))}"}
+            if kind_m in {"mask", "exposure_mask"}:
+                i = _idx(args.get("step_index"))
+                st = draft[i]
+                if not isinstance(st, ExposureStep):
+                    return {"ok": False, "error": f"step {i} is {st.name}, not Mask Exposure"}
+                m = getattr(st, "image_mask", None)
+                if not isinstance(m, np.ndarray):
+                    return {"ok": True, "kind": "mask", "step_index": i, "state": _tak_mask_state(st), "summary": f"mask step {i}: {_tak_mask_state(st)}"}
+                nx, _ = model.lateral_shape()
+                pitch = float(nx * model.voxel_size_nm / max(1, m.shape[0]))
+                try:
+                    feat = _agent_open_mask_feature_metrics(m.astype(bool), pitch, max_lines=48)
+                except Exception:
+                    feat = {}
+                feat = {k: (round(v, 2) if isinstance(v, float) else v) for k, v in (feat or {}).items() if isinstance(v, (int, float, str))}
+                return {"ok": True, "kind": "mask", "step_index": i, "open_fraction": round(float(np.mean(m)), 4),
+                        "pixel_nm": round(pitch, 4), "features": feat, "summary": f"mask step {i}: open {float(np.mean(m)):.3f}"}
+            return {"ok": False, "error": f"unknown kind {kind_m!r}; use summary | column | cross_section | cd | mask"}
+
+        # ---- checks / plan / end tools -------------------------------------
+        def t_validate_recipe(args: Dict[str, Any]) -> Dict[str, Any]:
+            issues: List[str] = []
+            notes: List[str] = []
+            en = [(i, s) for i, s in enumerate(draft) if s.enabled]
+            if not en:
+                return {"ok": True, "issues": ["no enabled steps"], "summary": "no enabled steps"}
+            if en[0][1].name != "Initialize Wafer":
+                notes.append("first enabled step is not Initialize Wafer: the flow continues on the existing structure")
+            resist_on = False
+            exposed_pending: Optional[int] = None
+            for i, s in en:
+                if s.name == "Initialize Wafer" and i != en[0][0]:
+                    issues.append(f"step {i}: Initialize Wafer in the middle of the flow resets the structure")
+                if s.name == "Spin Resist":
+                    resist_on = True
+                elif isinstance(s, ExposureStep):
+                    if not resist_on:
+                        issues.append(f"step {i}: Mask Exposure without a preceding Spin Resist")
+                    ms = _tak_mask_state(s)
+                    if ms not in {"attached", "file"}:
+                        issues.append(f"step {i}: Mask Exposure has no usable mask ({ms})")
+                    exposed_pending = i
+                elif s.name == "Resist Develop":
+                    if exposed_pending is None:
+                        issues.append(f"step {i}: Resist Develop without a preceding Mask Exposure")
+                    exposed_pending = None
+            if exposed_pending is not None:
+                issues.append(f"step {exposed_pending}: Mask Exposure is never developed (add Resist Develop)")
+            legacy: List[str] = []
+            try:
+                _s, _m, fix_warn = _agent_autofix_steps_and_meta([_webui_serialize_step(s) for s in draft], list(meta))
+                legacy = [str(w)[:200] for w in (fix_warn or []) if str(w).strip()][:12]
+            except Exception:
+                legacy = []
+            return {
+                "ok": True,
+                "issues": issues[:20],
+                "notes": notes[:8],
+                "autofix_would_change": legacy,
+                "summary": ("valid" if not issues else f"{len(issues)} issue(s)"),
+            }
+
+        def t_todo_write(args: Dict[str, Any]) -> Dict[str, Any]:
+            items = args.get("items", args.get("todos"))
+            txt = todo.update(items)
+            return {"ok": True, "todo": txt, "summary": f"{len(todo.items)} todo items"}
+
+        def t_ask_user(args: Dict[str, Any]) -> Dict[str, Any]:
+            q = str(args.get("question") or "").strip()
+            if not q:
+                return {"ok": False, "error": "question is required"}
+            return {"ok": True, "summary": "question sent to the user"}
+
+        def t_finish(args: Dict[str, Any]) -> Dict[str, Any]:
+            s = str(args.get("summary") or "").strip()
+            if not s:
+                return {"ok": False, "error": "summary is required"}
+            return {"ok": True, "summary": "finished"}
+
+        # ---- registry -------------------------------------------------------
+        reg = TakToolRegistry()
+        I = {"type": "integer"}
+        N = {"type": "number"}
+        S = {"type": "string"}
+        B = {"type": "boolean"}
+        OBJ = {"type": "object", "additionalProperties": True}
+        reg.register("get_state", "Domain size, enabled materials, the draft recipe (index, type, key params, mask state, purpose), run budget and the todo list.", {}, [], t_get_state, aliases=["state", "get_recipe", "recipe"])
+        reg.register("get_step_schema", "Parameter keys, types, ranges, units and choices for one step type.", {"step_type": S}, ["step_type"], t_get_step_schema, aliases=["schema", "step_schema"])
+        reg.register("get_step", "All parameters of one draft step.", {"index": I}, ["index"], t_get_step)
+        reg.register(
+            "add_step", "Insert a new step into the draft (index omitted = append). Params are validated against the schema; out-of-range values are clamped and reported.",
+            {"step_type": S, "index": I, "params": OBJ, "purpose": S, "enabled": B}, ["step_type"], t_add_step, mutating=True, aliases=["insert_step"],
+        )
+        reg.register("update_step", "Change parameters, enabled flag or purpose of a draft step.", {"index": I, "params": OBJ, "purpose": S, "enabled": B}, ["index"], t_update_step, mutating=True, aliases=["edit_step", "set_params", "modify_step"])
+        reg.register("remove_step", "Delete a draft step.", {"index": I}, ["index"], t_remove_step, mutating=True, aliases=["delete_step"])
+        reg.register("move_step", "Move a draft step to another position.", {"from_index": I, "to_index": I}, ["from_index", "to_index"], t_move_step, mutating=True)
+        reg.register(
+            "set_recipe", "Replace the whole draft with a new flow. Each item: {step_type, params, purpose, enabled}. Use for new flows; use update_step for tuning.",
+            {"steps": {"type": "array", "items": OBJ}}, ["steps"], t_set_recipe, mutating=True, aliases=["write_recipe", "new_recipe", "replace_recipe"],
+        )
+        shape_doc = (
+            "Shapes use nm along the model x and y axes, origin at the domain centre (the same frame as measure). "
+            "Each shape: {type, op: add|sub|intersect|xor|replace (default add), ...}. Types: "
+            "rect {cx_nm, cy_nm, w_nm, h_nm, angle_deg, round_nm}; circle {cx_nm, cy_nm, r_nm}; "
+            "ring {cx_nm, cy_nm, r_outer_nm, r_inner_nm}; ellipse {cx_nm, cy_nm, a_nm, b_nm, angle_deg}; "
+            "polygon {points_nm: [[x, y], ...]}; grating {pitch_nm, width_nm, angle_deg, offset_x_nm} "
+            "(angle 0: stripes repeat along x); hole_array {pitch_nm, diameter_nm, lattice: square|hex, "
+            "aperture: circle|square, rotation_deg, offset_x_nm, offset_y_nm}; open (whole field). "
+            "Morphology entries {op: dilate|erode|open|close, radius_nm} act on the mask so far. "
+            "The background is dark (0) unless background=clear; mask value 1 = clear (exposed)."
+        )
+        reg.register(
+            "design_mask",
+            "Create and attach the photomask of a Mask Exposure draft step. Give exact geometry with `shapes` (preferred), "
+            "or a natural-language `prompt` for the Mask Designer. " + shape_doc,
+            {"step_index": I, "shapes": {"type": "array", "items": OBJ}, "background": {"type": "string", "enum": ["dark", "clear"]},
+             "invert": B, "prompt": S, "name": S, "resolution": I},
+            ["step_index"], t_design_mask, mutating=True, aliases=["make_mask", "create_mask", "mask", "draw_mask"],
+        )
+        reg.register(
+            "run_recipe", "Execute the draft on the model from the cached prefix up to `upto_index` (default: last). The 3D view updates live. "
+            "Returns run time, flow metrics and log issues. Runs are limited by the run budget.",
+            {"upto_index": I}, [], t_run_recipe, mutating=True, aliases=["run", "simulate", "execute", "run_all"],
+        )
+        reg.register(
+            "measure", "Measure the current model. kind=summary (flow metrics), column (layer stack at x_nm,y_nm), "
+            "cross_section (axis X|Y, offset_nm, samples), cd (material, axis: CD/sidewall probe), mask (step_index).",
+            {"kind": {"type": "string", "enum": ["summary", "column", "cross_section", "cd", "mask"]}, "x_nm": N, "y_nm": N,
+             "axis": S, "offset_nm": N, "samples": I, "material": S, "step_index": I},
+            ["kind"], t_measure, aliases=["metrology", "inspect", "probe"],
+        )
+        reg.register("validate_recipe", "Static checks of the draft: resist before exposure, develop after exposure, masks attached, wafer init.", {}, [], t_validate_recipe, aliases=["check_recipe", "lint"])
+        reg.register(
+            "todo_write", "Replace the plan. items: [{content, status: pending|in_progress|completed}]; keep one item in_progress.",
+            {"items": {"type": "array", "items": {"type": "object", "properties": {"content": S, "status": S}}}}, ["items"], t_todo_write, aliases=["todo", "plan"],
+        )
+        reg.register("ask_user", "Ask the user one question when a decision cannot be made from the request (ends this task).", {"question": S}, ["question"], t_ask_user)
+        reg.register(
+            "finish", "End the task with a summary for the user: what changed in the recipe, what was verified by runs or measurements, and what remains open.",
+            {"summary": S}, ["summary"], t_finish, aliases=["done", "final_answer", "complete"],
+        )
+
+        # ---- prompt ---------------------------------------------------------
+        def _step_catalog() -> str:
+            rows: List[str] = []
+            try:
+                sch = _agent_step_schema()
+            except Exception:
+                sch = {}
+            for nm in PROCESS_STEP_FACTORIES:
+                keys = [str(sp.get("key")) for sp in (sch.get(nm) or []) if sp.get("key")]
+                rows.append(f"- {nm}: " + ", ".join(keys[:28]) + (" ..." if len(keys) > 28 else ""))
+            return "\n".join(rows)
+
+        dom = _tak_domain_info()
+        mats = [str(m.name) for mid, m in material_db.items() if material_db.is_enabled(int(mid))]
+        sys_prompt = (
+            "You are the process-integration agent of a voxel TCAD process-flow simulator. You design and tune "
+            "process recipes (ordered steps) for the user's structure by calling tools. Work like a senior "
+            "process-integration engineer: plan the module sequence, set physically sensible parameters, "
+            "run the flow, measure the result and correct it.\n\n"
+            f"Domain: {json.dumps(dom, ensure_ascii=False)}\n"
+            f"Enabled materials: {', '.join(mats)[:1500]}\n\n"
+            "Step types and their parameter keys (call get_step_schema for types, ranges, units and choices):\n"
+            f"{_step_catalog()}\n\n"
+            "Rules:\n"
+            "1. You edit a DRAFT copy of the recipe with get_state, set_recipe, add_step, update_step, remove_step and "
+            "move_step. Indices are 0-based. The user sees the draft live.\n"
+            "2. A lithography module is Spin Resist -> Mask Exposure -> (Post-Exposure Bake) -> Resist Develop, then the "
+            "pattern transfer (Etch or Deposition), then resist removal (Etch with material=Photoresist).\n"
+            "3. Every Mask Exposure needs a mask: call design_mask with exact `shapes` in nm (preferred), or a `prompt`. "
+            "Mask value 1 = clear (exposed). For a positive resist the exposed resist is removed at develop. "
+            "Mask Exposure optics and OPC (wavelength, na, sigma, focus, opc_*) are locked to their defaults: tune "
+            "the printed CD with the mask geometry (bias the clear width) and the dose.\n"
+            "4. Lengths are nm, times s, temperatures degC, angles deg. Lateral x, y are nm from the domain centre; "
+            "z is nm up from the wafer bottom. Keep features at least 2 voxels wide.\n"
+            "5. Call validate_recipe before run_recipe. run_recipe executes the draft on the model (the 3D view updates "
+            "live); runs are expensive and limited by the run budget, so make several edits per run.\n"
+            "6. After a run, check the result with measure (summary, column, cross_section, cd) against the goal and "
+            "fix the parameters that cause the deviation. Do not claim a value you did not measure.\n"
+            "7. For multi-step work keep a short plan with todo_write. Use ask_user only when a decision cannot be "
+            "made from the request.\n"
+            "8. End with finish(summary): what changed in the recipe, what was verified (measured numbers) and what "
+            "remains open. Write the summary in the user's language.\n"
+        )
+        if kind in {"iterate", "refine"}:
+            sys_prompt += (
+                f"\nTask mode: {kind}. Improve the existing recipe toward the goal. Prefer parameter changes over "
+                f"reordering; keep the module structure unless it is wrong. Run budget: {T['run_budget']} runs.\n"
+            )
+        else:
+            sys_prompt += f"\nTask mode: chat. Run budget: {T['run_budget']} runs (0 = edit only, do not run).\n"
+
+        # ---- conversation ---------------------------------------------------
+        conv0 = a.get("conversation") if isinstance(a.get("conversation"), list) else []
+        hist: List[Dict[str, Any]] = []
+        for m in conv0[-9:]:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or "")
+            if role not in {"user", "assistant"}:
+                continue
+            txt = str(m.get("content") or "").strip()
+            if txt:
+                hist.append({"role": role, "content": txt[:2400]})
+        if hist and hist[-1]["role"] == "user" and hist[-1]["content"] == str(msg_in or "").strip()[:2400]:
+            hist.pop()
+        while hist and hist[0]["role"] != "user":
+            hist.pop(0)
+        ctx_lines = [f"Current draft recipe ({len(draft)} steps):"]
+        for i in range(len(draft)):
+            ctx_lines.append(json.dumps(_brief(i), ensure_ascii=False, default=str)[:400])
+        if len(draft) == 0:
+            ctx_lines.append("(empty)")
+        for key in ("flow_goal", "purpose"):
+            v = str(a.get(key) or "").strip()
+            if v:
+                ctx_lines.append(f"{key}: {v[:400]}")
+        try:
+            rr = a.get("run_reports")
+            if isinstance(rr, list) and rr and isinstance(rr[-1], dict):
+                em = rr[-1].get("end_metrics") or rr[-1].get("metrics")
+                if isinstance(em, dict) and em:
+                    ctx_lines.append("Last run end metrics: " + json.dumps(em, ensure_ascii=False, default=str)[:900])
+        except Exception:
+            pass
+        if kind in {"iterate", "refine"}:
+            req = f"[{kind}] {msg_in}\nTuning rounds requested: {int(rounds)}."
+        else:
+            req = str(msg_in or "")
+        hist.append({"role": "user", "content": req + "\n\n" + "\n".join(ctx_lines)})
+
+        # ---- loop ------------------------------------------------------------
+        _stage_for = {"llm": "llm", "thinking": "llm", "assistant": "llm", "status": "status"}
+
+        def _on_event(ev_kind: str, text: str, extra: Dict[str, Any]) -> None:
+            tool = str(extra.get("tool") or "")
+            if ev_kind in {"tool", "tool_result"} and tool:
+                stage = "measurement" if tool in {"measure", "validate_recipe"} else f"process_{tool}"
+            else:
+                stage = _stage_for.get(ev_kind, "status")
+            try:
+                _agent_progress_event(prog, cfg, stage=stage, kind=("thinking" if ev_kind == "thinking" else "status"), text=str(text)[:600])
+            except Exception:
+                pass
+
+        try:
+            max_tok = int(cfg.get("max_tokens") or 4096)
+        except Exception:
+            max_tok = 4096
+        max_rounds = 28 if kind == "chat" else int(20 + 4 * max(1, int(rounds)))
+        try:
+            max_rounds = int(payload.get("max_rounds") or max_rounds)
+        except Exception:
+            pass
+        client = TcadToolCallClient(cfg, http_json=_agent_http_json)
+        loop = TcadAgentLoop(
+            client, reg, system_prompt=sys_prompt, todo=todo, max_rounds=int(max(4, min(80, max_rounds))),
+            max_tokens=int(max(512, min(32768, max_tok))), on_event=_on_event, cancel_check=_cancelled,
+        )
+        _agent_progress_event(prog, cfg, stage="llm", kind="status", text=f"Native tool-call agent started ({kind}, {len(reg.names())} tools).")
+        err = ""
+        try:
+            out = loop.run(hist)
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            out = {"stop_reason": "error", "final_text": "", "rounds": loop.stats.get("rounds", 0), "stats": dict(loop.stats), "usage": dict(client.usage)}
+
+        # ---- finalize --------------------------------------------------------
+        stop = str(out.get("stop_reason") or "")
+        reply = str(out.get("final_text") or "").strip()
+        changed = _sig(draft) != base_sig
+        if err and not reply:
+            reply = f"Agent error: {err}"
+        if stop == "cancelled":
+            reply = (reply + "\n\n" if reply else "") + "Stopped by the user."
+        elif stop in {"max_rounds", "tool_errors", "empty"} and not reply:
+            reply = f"The agent stopped ({stop}) before calling finish."
+        # iterate commits like the legacy Auto Iterate; chat/refine leave a proposal unless auto_apply.
+        commit = bool(changed and not err and stop != "cancelled" and (kind == "iterate" or auto_apply))
+        if T["runs"] and not commit and changed:
+            reply += (
+                "\n\n(The 3D model shows the result of the draft run. Apply the proposal to keep the recipe, "
+                "or Undo to restore the previous model.)"
+            )
+        steps_blob = [_webui_serialize_step(s) for s in draft]
+        if commit:
+            steps[:] = draft
+            a["step_meta"] = list(meta)
+            a.pop("pending_proposal", None)
+            try:
+                _autosave(f"agent {kind} (native)")
+            except Exception:
+                pass
+        elif changed:
+            a["pending_proposal"] = {
+                "steps": steps_blob,
+                "step_meta": list(meta),
+                "ts": _webui_timestamp(),
+                "user_message": str(msg_in or "")[:4000],
+                "source": "native_agent",
+            }
+        a["last_native_run"] = {
+            "ts": _webui_timestamp(), "kind": kind, "stop_reason": stop, "rounds": int(out.get("rounds") or 0),
+            "stats": out.get("stats") or {}, "usage": out.get("usage") or {}, "runs": int(T["runs"]),
+            "committed": bool(commit), "proposal": bool(changed and not commit),
+        }
+        try:
+            _agent_append("assistant", reply or "(no reply)")
+        except Exception:
+            pass
+        try:
+            _write_session_state()
+        except Exception:
+            pass
+        if changed and not commit:
+            _agent_progress_event(
+                prog, cfg, stage="proposal_ready", kind="status", text=f"Proposal ready ({len(steps_blob)} steps).",
+                draft={"steps": steps_blob, "step_meta": list(meta)},
+            )
+        try:
+            if T["runs"]:
+                _live_preview_publish("agent done", force=True)
+        except Exception:
+            pass
+        return {
+            "ok": not err or bool(changed),
+            "error": err,
+            "reply": reply,
+            "stop_reason": stop,
+            "changed": bool(changed),
+            "committed": bool(commit),
+            "runs": int(T["runs"]),
+            "rounds": int(out.get("rounds") or 0),
+            "warnings": [str(w) for w in T["warnings"]][-16:],
+        }
+
+    def _tak_loop_mode(payload0: Any) -> str:
+        """native (default) | legacy. Payload > env TCAD_AGENT_LOOP > agent config `agent_loop`."""
+        v = ""
+        if isinstance(payload0, dict):
+            v = str(payload0.get("agent_loop", "") or "").strip().lower()
+        if not v:
+            v = str(os.environ.get("TCAD_AGENT_LOOP", "") or "").strip().lower()
+        if not v:
+            try:
+                v = str(_agent_get_config().get("agent_loop", "") or "").strip().lower()
+            except Exception:
+                v = ""
+        return "legacy" if v in {"legacy", "pipeline", "old", "classic"} else "native"
+
     while True:
         # Idle tick (poll with timeout) so debounced autosaves can flush even when the
         # browser stops sending requests.
@@ -60478,6 +65154,7 @@ def _webui_worker_main(
                         "temperature",
                         "request_timeout_s",
                         "orchestration_mode",
+                        "agent_loop",
                         "use_templates",
                         "max_retries",
                         "skills_dir",
@@ -61458,6 +66135,119 @@ def _webui_worker_main(
                     pass
                 conn.send({"ok": True, "result": {"imported": int(imported), "errors": errors[:12], "docs": docs_out}, "rid": rid})
                 continue
+
+            if cmd in {"agent_chat", "agent_iterate", "agent_refine"} and _tak_loop_mode(payload) == "native" and _agent_llm_ready(_agent_get_config()):
+                # Native tool-call agent loop (default). The legacy pipeline stays behind
+                # agent_loop=legacy (payload / TCAD_AGENT_LOOP / Agent Settings).
+                kind_n = {"agent_chat": "chat", "agent_iterate": "iterate", "agent_refine": "refine"}[cmd]
+                cfg = _agent_get_config()
+                msg_in = str(payload.get("message", payload.get("msg", "")) or "").strip()
+                if kind_n == "chat" and not msg_in:
+                    conn.send({"ok": False, "error": "Empty message", "rid": rid})
+                    continue
+                if not msg_in:
+                    msg_in = (
+                        "Tune the current recipe toward the flow goal: run it, measure the result and correct the "
+                        "parameters that cause deviations. Prefer parameter changes over step reordering."
+                    )
+                try:
+                    msg_in = _agent_redact_secrets_text(msg_in, cfg)
+                except Exception:
+                    msg_in = str(msg_in or "")
+                auto_apply = bool(payload.get("auto_apply", False))
+                try:
+                    rounds_n = int(max(1, min(5, int(payload.get("rounds", payload.get("n", 2))))))
+                except Exception:
+                    rounds_n = 2
+                qt = str(payload.get("quota_token", "") or "").strip()[:96]
+                skip_quota = False
+                if kind_n == "iterate" and qt:
+                    try:
+                        exp_ts = float(_agent_iterate_quota_tokens.pop(qt, 0.0) or 0.0)
+                        skip_quota = exp_ts >= time.time()
+                    except Exception:
+                        skip_quota = False
+                if not skip_quota:
+                    ok_quota, quota_st, quota_err = _llm_quota_try_consume(session_id, kind="ai_agent", cost=1)
+                    if not bool(ok_quota):
+                        conn.send({
+                            "ok": False, "code": "quota", "error": str(quota_err or "AI Agent daily quota reached."),
+                            "result": {"llm_quota": quota_st}, "rid": rid,
+                        })
+                        continue
+                if kind_n == "chat" and qt:
+                    try:
+                        now_ts = time.time()
+                        for k_q in list(_agent_iterate_quota_tokens.keys()):
+                            if float(_agent_iterate_quota_tokens.get(k_q, 0.0) or 0.0) < now_ts:
+                                _agent_iterate_quota_tokens.pop(k_q, None)
+                        _agent_iterate_quota_tokens[qt] = float(now_ts + 900.0)
+                    except Exception:
+                        pass
+                a_n = _agent_get_state(create=True)
+                if kind_n in {"iterate", "refine"} and not (str(a_n.get("flow_goal") or "").strip() or str(a_n.get("purpose") or "").strip()):
+                    a_n["flow_goal"] = msg_in[:240]
+                try:
+                    _agent_append("user", ("" if kind_n == "chat" else f"[{kind_n}] ") + msg_in)
+                except Exception:
+                    pass
+                prog = _agent_progress_new(kind_n, cfg)
+                try:
+                    _agent_progress_write(prog)
+                    _agent_progress_event(prog, cfg, stage="start", kind="start", text=f"Agent {kind_n} started (native tool-call loop).")
+                    _agent_progress_event(prog, cfg, stage="request", kind="request", text=f"Request: {msg_in[:280]}")
+                except Exception:
+                    pass
+                try:
+                    res_n = _tak_native_task(kind_n, cfg, prog, msg_in=msg_in, auto_apply=auto_apply, rounds=rounds_n, payload=payload)
+                except Exception as exc:
+                    err_n = f"{type(exc).__name__}: {exc}"
+                    try:
+                        _agent_append("assistant", f"Agent error: {err_n}")
+                        _write_session_state()
+                    except Exception:
+                        pass
+                    try:
+                        _agent_progress_event(prog, cfg, stage="error", kind="error", text=err_n[:400], error=err_n, running=False)
+                    except Exception:
+                        pass
+                    conn.send({"ok": False, "error": err_n, "rid": rid})
+                    continue
+                if not res_n.get("ok"):
+                    err_n = str(res_n.get("error") or "Agent failed.")
+                    try:
+                        _agent_progress_event(prog, cfg, stage="error", kind="error", text=err_n[:400], error=err_n, running=False)
+                    except Exception:
+                        pass
+                    conn.send({"ok": False, "error": err_n, "result": {"ui_state": current_ui_state}, "rid": rid})
+                    continue
+                if res_n.get("committed"):
+                    hint_n = f"Agent {kind_n} done: recipe updated ({res_n.get('runs', 0)} run(s))."
+                elif res_n.get("changed"):
+                    hint_n = "Proposal ready. Click Apply Proposal."
+                else:
+                    hint_n = "Agent done (no recipe change)."
+                try:
+                    _agent_progress_event(prog, cfg, stage="done", kind="status", text=hint_n, running=False)
+                except Exception:
+                    pass
+                if res_n.get("committed") or res_n.get("runs"):
+                    conn.send({
+                        "ok": True,
+                        "result": {
+                            "recipe": [_webui_serialize_step(s) for s in steps],
+                            "model": _webui_model_summary(model),
+                            "ui_state": current_ui_state,
+                            "log": model.history[-250:],
+                            "warnings": list(res_n.get("warnings") or [])[-16:],
+                            "hint": hint_n,
+                        },
+                        "rid": rid,
+                    })
+                else:
+                    conn.send({"ok": True, "result": {"ui_state": current_ui_state, "hint": hint_n}, "rid": rid})
+                continue
+
 
             if cmd == "agent_chat":
                 msg_in = str(payload.get("message", payload.get("msg", "")) or "").strip()
@@ -68184,7 +72974,7 @@ def _webui_worker_main(
                     "name": str(current_recipe_name or "Untitled"),
                     "exported_at": _webui_timestamp(),
                     "domain": {
-                        "grid_shape": [int(v) for v in model.grid.shape],
+                        "grid_shape": [int(v) for v in model.grid_shape],
                         "voxel_size_nm": float(model.voxel_size_nm),
                         "threads": int(model.max_workers),
                     },
@@ -69319,9 +74109,9 @@ def _webui_worker_main(
                     except Exception:
                         return float(default)
 
-                nx = max(1, _as_int(payload.get("nx"), model.grid.shape[0]))
-                ny = max(1, _as_int(payload.get("ny"), model.grid.shape[1]))
-                nz = max(1, _as_int(payload.get("nz"), model.grid.shape[2]))
+                nx = max(1, _as_int(payload.get("nx"), model.grid_shape[0]))
+                ny = max(1, _as_int(payload.get("ny"), model.grid_shape[1]))
+                nz = max(1, _as_int(payload.get("nz"), model.grid_shape[2]))
                 voxel = _as_float(payload.get("voxel"), model.voxel_size_nm)
                 threads = max(1, _as_int(payload.get("threads"), model.max_workers))
                 _push_undo()
@@ -70161,7 +74951,7 @@ def _webui_worker_main(
                         "name": str(rec_name),
                         "exported_at": _webui_timestamp(),
                         "domain": {
-                            "grid_shape": list(model_state.get("grid_shape", model.grid.shape)),
+                            "grid_shape": list(model_state.get("grid_shape", model.grid_shape)),
                             "voxel_size_nm": float(model_state.get("voxel_size_nm", model.voxel_size_nm)),
                         },
                         "ui_state": ui_state,
@@ -70173,7 +74963,7 @@ def _webui_worker_main(
                         "name": current_recipe_name,
                         "exported_at": _webui_timestamp(),
                         "domain": {
-                            "grid_shape": [int(v) for v in model.grid.shape],
+                            "grid_shape": [int(v) for v in model.grid_shape],
                             "voxel_size_nm": float(model.voxel_size_nm),
                             "threads": int(model.max_workers),
                         },
@@ -70187,6 +74977,9 @@ def _webui_worker_main(
             if cmd == "preview_manifest":
                 face_limit = int(payload.get("face_limit", 40000))
                 mode = str(payload.get("mode", "solid")).strip().lower()
+                if mode == "solid":
+                    _live_preview_state["face_limit"] = int(max(2000, min(250000, face_limit)))
+                _live_preview_state["gbuf_payload"] = None
                 result = _prepare_preview(face_limit=face_limit, mode=mode)
                 conn.send({"ok": True, "result": result, "rid": rid})
                 continue
@@ -70197,6 +74990,13 @@ def _webui_worker_main(
                 continue
 
             if cmd == "render_gbuffer":
+                try:
+                    _gm = str(payload.get("mode", "solid") or "solid").strip().lower()
+                    _gp_prev = _live_preview_state.get("gbuf_payload")
+                    if _gm == "solid" or not isinstance(_gp_prev, dict) or _gp_prev.get("mode") != "solid":
+                        _live_preview_state["gbuf_payload"] = {k: v for k, v in payload.items() if k != "_accept_gzip"}
+                except Exception:
+                    pass
                 result = _render_gbuffer(payload)
                 conn.send(result)
                 continue
@@ -70234,6 +75034,7 @@ def _webui_worker_main(
                     "index": int(index),
                     "index_max": int(index_max),
                     "shape": [int(section.shape[0]), int(section.shape[1])],
+                    "pitch_nm": float(model.section_pitch_nm()) if hasattr(model, "section_pitch_nm") else float(model.voxel_size_nm),
                     "dtype": "u16",
                     "data_b64": base64.b64encode(section.tobytes(order="C")).decode("ascii"),
                 }
@@ -71357,6 +76158,51 @@ class _WebUIRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(resp, status=200, set_cookie=set_cookie)
             return
 
+        if path == "/api/live/preview":
+            try:
+                since = int(query.get("since", ["-1"])[0])
+            except Exception:
+                since = -1
+            blob: Dict[str, Any] = {}
+            try:
+                _webui_session_paths(sess.storage_dir)["live_watch"].touch()
+            except Exception:
+                pass
+            try:
+                lp = _webui_session_paths(sess.storage_dir)["live_preview"]
+                if lp.exists() and lp.is_file():
+                    blob = json.loads(lp.read_text(encoding="utf-8"))
+            except Exception:
+                blob = {}
+            if not isinstance(blob, dict):
+                blob = {}
+            try:
+                seq = int(blob.get("seq", 0) or 0)
+            except Exception:
+                seq = 0
+            if not blob or seq <= since or since < 0:
+                self._send_json({"ok": True, "result": {"seq": seq, "unchanged": True}, "rid": secrets.token_hex(8)}, status=200, set_cookie=set_cookie)
+                return
+            self._send_json({"ok": True, "result": blob, "rid": secrets.token_hex(8)}, status=200, set_cookie=set_cookie)
+            return
+
+        if path == "/api/live/frame":
+            try:
+                sp = _webui_session_paths(sess.storage_dir)
+                meta = json.loads(sp["live_preview"].read_text(encoding="utf-8")).get("frame") or {}
+                data = sp["live_frame"].read_bytes()
+            except Exception:
+                self._send_json({"ok": False, "error": "No live frame"}, status=404, set_cookie=set_cookie)
+                return
+            if not data:
+                self._send_json({"ok": False, "error": "No live frame"}, status=404, set_cookie=set_cookie)
+                return
+            extra = {"Cache-Control": "no-store"}
+            if str(meta.get("encoding") or "").lower().strip() == "gzip":
+                extra["Content-Encoding"] = "gzip"
+            self._send_bytes(data, str(meta.get("content_type") or "application/octet-stream"), status=200, extra_headers=extra, set_cookie=set_cookie)
+            return
+
         if path == "/api/agent/progress":
             if not bool(getattr(self.server.manager, "enable_ai_agent", False)):
                 self._send_json({"ok": False, "code": "disabled", "error": "AI Agent is disabled"}, status=403, set_cookie=set_cookie)
@@ -71473,7 +76319,7 @@ class _WebUIRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
             preview_dir = _webui_session_paths(sess.storage_dir)["preview_dir"]
             file_path = preview_dir / f"rev{rev}_mat{mat_id}_{mode}.geom"
-            if not file_path.exists():
+            if not file_path.exists() and str(query.get("live", ["0"])[0]) != "1":
                 # Try regenerate once.
                 sess.rpc("preview_manifest", {"face_limit": 40000, "mode": mode})
             if not file_path.exists():
@@ -71744,6 +76590,17 @@ class _WebUIRequestHandler(http.server.BaseHTTPRequestHandler):
             payload = self._read_json()
             resp = sess.rpc("agent_apply", payload, timeout_s=180.0)
             self._send_json(resp, status=200, set_cookie=set_cookie)
+            return
+
+        if path == "/api/agent/cancel":
+            if not bool(getattr(self.server.manager, "enable_ai_agent", False)):
+                self._send_json({"ok": False, "code": "disabled", "error": "AI Agent is disabled"}, status=403, set_cookie=set_cookie)
+                return
+            try:
+                _webui_session_paths(sess.storage_dir)["agent_cancel"].write_text(str(time.time()), encoding="utf-8")
+                self._send_json({"ok": True, "result": {"cancel_requested": True}}, status=200, set_cookie=set_cookie)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=500, set_cookie=set_cookie)
             return
 
         if path == "/api/agent/clear":
@@ -80208,7 +85065,8 @@ _WEBUI_INDEX_HTML = r"""<!DOCTYPE html>
                   <div class="form-group" style="width:260px">
                     <label>Orchestration</label>
                     <select id="agent-orchestration-mode">
-                      <option value="multi">Multi-agent (stable)</option>
+                      <option value="native">Native tool-call agent (default)</option>
+                      <option value="multi">Multi-agent (legacy)</option>
                       <option value="quick">Quick (single call)</option>
                     </select>
                   </div>
@@ -80465,6 +85323,7 @@ _WEBUI_INDEX_HTML = r"""<!DOCTYPE html>
                 <button class="btn" id="agent-refine-btn">Refine (last run)</button>
                 <button class="btn" id="agent-iterate-btn">Auto Iterate</button>
                 <input id="agent-iterate-rounds" type="number" min="1" max="5" step="1" value="2" title="Auto iterate rounds" style="width:76px" />
+                <button class="btn" id="agent-stop-btn" title="Stop the running agent task after the current tool call">Stop</button>
                 <button class="btn btn-danger" id="agent-clear-btn">Clear</button>
               </div>
               <div class="hint-inline" id="agent-status" style="min-height:18px"></div>
@@ -83734,6 +88593,7 @@ function _agentVisibleDraftCount(steps, taskId, running) {
 }
 
 function stopAgentProgressPolling(clear = false) {
+  try { stopLivePreview('agent'); } catch (e) {}
   try {
     if (state._agentProgressTimer) clearInterval(state._agentProgressTimer);
   } catch (e) {}
@@ -83795,6 +88655,7 @@ async function pollAgentProgressOnce() {
 function startAgentProgressPolling(intervalMs = 650) {
   if (!_agentEnabled()) return;
   stopAgentProgressPolling(true);
+  try { startLivePreview('agent'); } catch (e) {}
   try { pollAgentProgressOnce(); } catch (e) {}
   try {
     state._agentProgressTimer = setInterval(() => { try { pollAgentProgressOnce(); } catch (e) {} }, Math.max(250, intervalMs));
@@ -85208,7 +90069,7 @@ function renderAgentConfigInputs() {
   if (baseUrl) { try { if (cfg.base_url) baseUrl.value = String(cfg.base_url); } catch (e) {} }
   if (temp) { try { if (cfg.temperature != null) temp.value = String(cfg.temperature); } catch (e) {} }
   if (timeoutS) { try { if (cfg.request_timeout_s != null) timeoutS.value = String(cfg.request_timeout_s); } catch (e) {} }
-  if (orch) { try { if (cfg.orchestration_mode) orch.value = String(cfg.orchestration_mode); } catch (e) {} }
+  if (orch) { try { if (String(cfg.agent_loop || 'native') === 'native') orch.value = 'native'; else if (cfg.orchestration_mode) orch.value = String(cfg.orchestration_mode); } catch (e) {} }
   if (useT) { try { useT.checked = (cfg.use_templates == null) ? true : !!cfg.use_templates; } catch (e) {} }
   if (paramMode) { try { paramMode.value = String(cfg.param_tuning_mode || cfg.autotune_mode || 'on'); } catch (e) {} }
   if (rlMode) { try { rlMode.value = String(cfg.etch_rl_mode || cfg.etch_rl_microcontrol_mode || cfg.rl_mode || 'on'); } catch (e) {} }
@@ -87910,8 +92771,11 @@ async function flushEditsNow(timeoutMs = 0) {
 
 function setHeaderStats(model) {
   if (!model) return;
-  $('stat-grid').textContent = `${model.grid_shape[0]}×${model.grid_shape[1]}×${model.grid_shape[2]}`;
-  $('stat-voxel').textContent = `${model.voxel_size_nm} nm`;
+  const dgs = Array.isArray(model.domain_grid_shape) ? model.domain_grid_shape : model.grid_shape;
+  const dvx = Number.isFinite(parseFloat(model.domain_voxel_size_nm)) ? model.domain_voxel_size_nm : model.voxel_size_nm;
+  const layered = !!(model.kernel && model.kernel.kernel === 'layered');
+  $('stat-grid').textContent = `${dgs[0]}×${dgs[1]}×${dgs[2]}` + (layered ? ` (layered, view ${model.grid_shape[0]}×${model.grid_shape[1]}×${model.grid_shape[2]})` : '');
+  $('stat-voxel').textContent = `${dvx} nm`;
   $('stat-threads').textContent = `${model.threads}`;
   $('stat-history').textContent = `${(state.recipes || []).length}`;
   $('stat-session').textContent = state.sessionId ? String(state.sessionId).slice(0, 10) : '-';
@@ -91338,8 +96202,94 @@ async function pollLiveLogOnce(limit = 250) {
   }
 }
 
+// Live 3D preview during long runs and agent tasks. The worker publishes the structure to disk
+// after executed steps (throttled); the HTTP server serves it without an RPC, so the view keeps
+// updating while the run blocks the worker.
+let _livePreviewSeq = -1;
+let _livePreviewTimer = null;
+let _livePreviewBusy = false;
+const _livePreviewOwners = new Set();
+
+async function pollLivePreviewOnce() {
+  if (_livePreviewBusy || !_livePreviewOwners.size) return;
+  if (state.viewerMode && state.viewerMode !== '3d') return;
+  _livePreviewBusy = true;
+  try {
+    const res = await apiGet(`/api/live/preview?since=${encodeURIComponent(_livePreviewSeq)}`, 4000);
+    const r = (res && res.ok) ? res.result : null;
+    if (!r) return;
+    const seq = parseInt(r.seq, 10);
+    if (!Number.isFinite(seq)) return;
+    if (_livePreviewSeq < 0) { _livePreviewSeq = seq; return; }  // first poll: baseline only
+    if (r.unchanged || seq <= _livePreviewSeq) return;
+    if (state.viewerBackend === 'remote') {
+      if (!r.frame) { _livePreviewSeq = seq; return; }
+      const resp = await fetch(`/api/live/frame?seq=${encodeURIComponent(seq)}`, apiFetchInit({}));
+      if (!resp.ok) return;
+      const g = _parseGbuffer(await resp.arrayBuffer());
+      if (!_livePreviewOwners.size) return;
+      if (g) _composeRemoteFrame(g, (r.frame.mode === 'fast') ? 'fast' : 'solid');
+    } else {
+      const man = r.manifest;
+      if (!man || !Array.isArray(man.meshes)) { _livePreviewSeq = seq; return; }
+      // Fetch every mesh first, then swap the scene in one synchronous pass (no flicker,
+      // no interleaving with a regular refresh).
+      const pre = {};
+      const rev = parseInt(man.rev, 10);
+      const mode = encodeURIComponent(String(man.mode || 'solid'));
+      for (const m of man.meshes) {
+        const resp = await fetch(`/api/preview/geom?mat_id=${m.mat_id}&rev=${rev}&mode=${mode}&live=1`, apiFetchInit({}));
+        if (!resp.ok) return;  // superseded by a newer revision; the next poll picks it up
+        pre[String(m.mat_id)] = await resp.arrayBuffer();
+      }
+      if (!_livePreviewOwners.size) return;
+      await loadPreviewFromManifest(Object.assign({}, man, { live: true, _prefetched: pre }));
+    }
+    _livePreviewSeq = seq;
+    try {
+      const st = $('agent-status');
+      if (r.step_name && st && state.agentProgress && state.agentProgress.running) {
+        st.textContent = `3D live: step ${(parseInt(r.step_index, 10) || 0) + 1} ${r.step_name}`;
+      }
+    } catch (e) {}
+  } catch (e) {
+  } finally {
+    _livePreviewBusy = false;
+  }
+}
+
+function startLivePreview(owner = 'run', intervalMs = 900) {
+  _livePreviewOwners.add(String(owner));
+  if (_livePreviewTimer) return;
+  _livePreviewSeq = -1;
+  const tick = async () => {
+    if (!_livePreviewOwners.size) { _livePreviewTimer = null; return; }
+    try { await pollLivePreviewOnce(); } catch (e) {}
+    if (!_livePreviewOwners.size) { _livePreviewTimer = null; return; }
+    _livePreviewTimer = setTimeout(tick, Math.max(400, intervalMs | 0));
+  };
+  _livePreviewTimer = setTimeout(tick, 50);
+}
+
+function stopLivePreview(owner = 'run') {
+  _livePreviewOwners.delete(String(owner));
+  if (!_livePreviewOwners.size && _livePreviewTimer) {
+    try { clearTimeout(_livePreviewTimer); } catch (e) {}
+    _livePreviewTimer = null;
+  }
+}
+
+async function agentCancelTask() {
+  try {
+    const res = await apiPost('/api/agent/cancel', {}, 8000);
+    const st = $('agent-status');
+    if (st) st.textContent = (res && res.ok) ? 'Stop requested; the agent stops after the current step.' : 'Stop failed.';
+  } catch (e) {}
+}
+
 function startLiveLogPolling(intervalMs = 650, limit = 250) {
   _liveLogPollActive = true;
+  try { startLivePreview('run'); } catch (e) {}
   const tick = async () => {
     if (!_liveLogPollActive) return;
     try { await pollLiveLogOnce(limit); } catch (e) {}
@@ -91352,15 +96302,18 @@ function startLiveLogPolling(intervalMs = 650, limit = 250) {
 
 function stopLiveLogPolling() {
   _liveLogPollActive = false;
+  try { stopLivePreview('run'); } catch (e) {}
   if (_liveLogPollTimer) { try { clearTimeout(_liveLogPollTimer); } catch (e) {} _liveLogPollTimer = null; }
 }
 
 function updateDomainUI(model) {
   if (!model) return;
-  $('nx').value = model.grid_shape[0];
-  $('ny').value = model.grid_shape[1];
-  $('nz').value = model.grid_shape[2];
-  $('voxel').value = model.voxel_size_nm;
+  const dgs = Array.isArray(model.domain_grid_shape) ? model.domain_grid_shape : model.grid_shape;
+  const dvx = Number.isFinite(parseFloat(model.domain_voxel_size_nm)) ? model.domain_voxel_size_nm : model.voxel_size_nm;
+  $('nx').value = dgs[0];
+  $('ny').value = dgs[1];
+  $('nz').value = dgs[2];
+  $('voxel').value = dvx;
   $('threads').value = model.threads;
 }
 
@@ -94585,8 +99538,9 @@ function _ensureCutawayCapMesh(which, slice) {
   const axis = _sanitizeSliceAxis(slice.axis || (which === 2 ? state.sliceAxis2 : state.sliceAxis));
   const voxelNm = (state.model && Number.isFinite(parseFloat(state.model.voxel_size_nm))) ? parseFloat(state.model.voxel_size_nm) : 5.0;
   const voxelUm = voxelNm / 1000.0;
-  let wUm = Math.max(0.02, (slice.w | 0) * voxelUm);
-  let hUm = Math.max(0.02, (slice.h | 0) * voxelUm);
+  const pixUm = (Number(slice.pitch_nm) > 0) ? (Number(slice.pitch_nm) / 1000.0) : voxelUm;
+  let wUm = Math.max(0.02, (slice.w | 0) * pixUm);
+  let hUm = Math.max(0.02, (slice.h | 0) * pixUm);
   // For X slices, slice.w=Y and slice.h=Z; PlaneGeometry local axes after rotation are (Z,Y),
   // so swap physical dimensions to keep the cap size correct.
   if (axis === 'X') { const tmp = wUm; wUm = hUm; hUm = tmp; }
@@ -96417,8 +101371,9 @@ function renderLegendForSlice(dataU16OrList) {
 
         const pw = (sliceOffCanvas && (sliceOffCanvas.width | 0) > 0) ? (sliceOffCanvas.width | 0) : (slice.w | 0);
         const ph = (sliceOffCanvas && (sliceOffCanvas.height | 0) > 0) ? (sliceOffCanvas.height | 0) : (slice.h | 0);
-        const planeWNm = pw * voxelNm;
-        const planeHNm = ph * voxelNm;
+        const pixNm = (Number(slice.pitch_nm) > 0) ? Number(slice.pitch_nm) : voxelNm;
+        const planeWNm = pw * pixNm;
+        const planeHNm = ph * pixNm;
         const idx = (slice.index | 0);
         const slicePosNm = (idx + 0.5) * voxelNm;
 
@@ -96747,7 +101702,8 @@ function renderLegendForSlice(dataU16OrList) {
           const ax1 = String(r.axis || axis).toUpperCase();
           const ii = parseInt(r.index) || idx;
           const mx = parseInt(r.index_max);
-          return { axis: ax1, index: ii, index_max: Number.isFinite(mx) ? mx : axisMax(ax1), w: ww, h, data };
+          const pn = parseFloat(r.pitch_nm);
+          return { axis: ax1, index: ii, index_max: Number.isFinite(mx) ? mx : axisMax(ax1), w: ww, h, data, pitch_nm: (Number.isFinite(pn) && pn > 0) ? pn : 0 };
         }
 
         if (!state.videoExporting) showNotification('加载切片中...');
@@ -96840,7 +101796,8 @@ function renderLegendForSlice(dataU16OrList) {
         const ax = String(r.axis || axis).toUpperCase();
         const ii = parseInt(r.index) || idx;
         const mx = parseInt(r.index_max);
-        return { axis: ax, index: ii, index_max: Number.isFinite(mx) ? mx : axisMax(ax), w: ww, h, data };
+        const pn = parseFloat(r.pitch_nm);
+        return { axis: ax, index: ii, index_max: Number.isFinite(mx) ? mx : axisMax(ax), w: ww, h, data, pitch_nm: (Number.isFinite(pn) && pn > 0) ? pn : 0 };
       }
 
       if (!state.videoExporting) showNotification('加载切片中...');
@@ -97811,12 +102768,16 @@ async function loadPreviewFromManifest(manifest) {
   for (const m of meshes) {
     let geomRaw = null;
     try {
-      const urlGeom = `/api/preview/geom?mat_id=${m.mat_id}&rev=${rev}&mode=${encodeURIComponent(meshMode)}`;
-      const resp = await fetch(urlGeom, apiFetchInit({}));
-      if (!resp.ok) throw new Error('geom http ' + resp.status);
-      const buf = await resp.arrayBuffer();
+      let buf = (manifest._prefetched && manifest._prefetched[String(m.mat_id)]) || null;
+      if (!buf) {
+        const urlGeom = `/api/preview/geom?mat_id=${m.mat_id}&rev=${rev}&mode=${encodeURIComponent(meshMode)}${manifest.live ? '&live=1' : ''}`;
+        const resp = await fetch(urlGeom, apiFetchInit({}));
+        if (!resp.ok) throw new Error('geom http ' + resp.status);
+        buf = await resp.arrayBuffer();
+      }
       geomRaw = parseTCADGeom(buf);
     } catch (e) {
+      if (manifest.live) continue;
       const url = `/api/preview/stl?mat_id=${m.mat_id}&rev=${rev}&mode=${encodeURIComponent(meshMode)}`;
       const buf = await fetch(url, apiFetchInit({})).then(r => r.arrayBuffer());
       geomRaw = loader.parse(buf);
@@ -98872,6 +103833,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (agentIterBtn) agentIterBtn.addEventListener('click', agentIterateFromUI);
   const agentClearBtn = $('agent-clear-btn');
   if (agentClearBtn) agentClearBtn.addEventListener('click', agentClearConversation);
+  const agentStopBtn = $('agent-stop-btn');
+  if (agentStopBtn) agentStopBtn.addEventListener('click', agentCancelTask);
 	  try { _agentInitCardCollapse(); } catch (e) {}
 	  const agentSaveCfgBtn = $('agent-save-config-btn');
 	  if (agentSaveCfgBtn) agentSaveCfgBtn.addEventListener('click', agentSaveConfigFromUI);
